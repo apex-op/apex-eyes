@@ -1,0 +1,39 @@
+# AGENTS.md — apex-eyes
+
+Repository instructions for coding agents working in `/home/apexdev/dev/apex-eyes`.
+State directory (`<state-dir>`): `aa/`.
+
+## Authoritative References
+- Global Engineering Principles apply across all units unless `SPEC.md` or this file explicitly specifies stricter rules.
+- `SPEC.md` is the product, security, and verification contract. Read the relevant sections of `SPEC.md`, `aa/SESSION.md`, and `aa/DECISIONS.md` before changing code.
+
+## Non-Negotiable Repo Invariants (from `SPEC.md`)
+1. **Strict read-only MCP surface:** Zero write, edit, patch, delete, shell-execution, or git-mutating code paths in the MCP server or tool layer. Mounted workspaces are read-only (`MS_RDONLY`).
+2. **Zero `apexdev` privilege escalation:** Never assume or require `sudo` for `apexdev`, never use `tailscale --operator=apexdev`, and never loosen `/home/apexdev` permissions (stays `700 apexdev:apexdev`). Privileged install/lifecycle actions belong to `apexadmin` via `/usr/local/sbin/apex-eyes` and `systemd`.
+3. **Zero inbound macOS listeners:** `apex-air` never runs an inbound server or listener; `browser-badge/` only initiates outbound `POST /shutdown` to the configured `apex-eyes` origin upon explicit two-click confirmation.
+4. **Zero telemetry:** No analytics, crash reporters, external CDN fetches, or cloud relays. Daemon sockets bind `127.0.0.1:8788` only (`IPAddressDeny=any`, `IPAddressAllow=localhost`).
+5. **No sensitive inventory in tracked files:** Never commit real IP addresses, MAC addresses, tailnet FQDNs, personal usernames, tokens, or secrets. Use placeholders only: `<APEX_MINI_TS_FQDN>`, `<APEX_MINI_TS_IP>`, `<MAC_USER>`, `<OAUTH_REDIRECT_URI>`.
+
+## Workflow & Check Gate
+- Unit workflow state lives in `aa/` (`aa/SESSION.md`, `aa/DECISIONS.md`, `aa/LEDGER.md`, `aa/units/`).
+- Canonical check gate: `bash scripts/check.sh` (**TBD** — to be created and populated in `UNIT-1` when the Python project scaffold lands).
+
+## Escalation Triggers (`NEED_DECISION`)
+Stop and escalate to the Operator before proceeding if a change would:
+- Hit any standard `aa-loop` trigger (unsettled product/UX rule, missing external contract/wire format/test oracle, scope expansion, or destructive action).
+- Bend or weaken any `SPEC.md` Hard Invariant.
+- Add any write, file-mutation, shell-exec, or git-mutation tool or endpoint.
+- Enable Dynamic Client Registration (DCR) or external Client ID Metadata Document (CIMD) fetching.
+- Modify Core Bus dotfiles or shared host tooling (`~/.tmux.conf`, `apex-tty`, `apex-mux`, `apex-probe`, Samba).
+- Introduce unapproved runtime dependencies or build toolchains.
+
+## Operator Build / Run / Release
+- **Distribution target:** Personal/local deployment on `apex-mini` and `apex-air`.
+  - `apex-mini`: `apexadmin` installs runtime and units to `/opt/apex-eyes`, `/usr/local/sbin/apex-eyes`, and `/etc/systemd/system/`.
+  - `apex-air`: Unpacked Brave Manifest V3 extension loaded directly from `browser-badge/`.
+- **Local env / SDK prerequisites (zero secrets):**
+  - `apex-mini`: `Python >= 3.13` (Debian 13 system `Python 3.13.5` for the deployed `/opt/apex-eyes/.venv`), `uv`, `ripgrep`, `git`, `systemd`, `tailscale`.
+  - `apex-air`: Brave Browser (for unpacked MV3 `browser-badge/`) and existing `apex-mini-admin` SSH access for operator toggles.
+- **Dev / run commands:** `TBD` (to be populated and verified once `UNIT-1` creates the Python project scaffold and `scripts/check.sh`).
+- **Version / changelog sources:** `TBD` (to be populated when `pyproject.toml` and `CHANGELOG.md` are created).
+- **Release / install steps:** `TBD` (to be populated when `UNIT-3` and `UNIT-4` add deploy/uninstall scripts, `systemd` units, `apex-air` wrappers, and unpacked extension load docs).
