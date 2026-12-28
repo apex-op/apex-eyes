@@ -468,7 +468,7 @@
   <main class="stack">
     <section class="card" aria-label="Live Daemon Status">
       <div class="status-header">
-        <span id="status-chip" class="status-pill" data-state="idle">
+        <span id="status-chip" class="status-pill" data-state="idle" role="status" aria-live="polite" aria-atomic="true">
           <span class="status-dot" aria-hidden="true"></span>
           <span id="status-chip-label">Not configured</span>
         </span>
@@ -480,7 +480,7 @@
       <p id="repos-empty" class="repos-empty">Configure origin and kill token to check live status.</p>
     </section>
 
-    <section id="settings-panel" class="card" aria-label="Connection Settings">
+    <section id="settings-panel" class="card" aria-label="Connection Settings" hidden>
       <form id="config-form" novalidate>
         <div class="field">
           <label for="origin-input">apex-eyes Origin</label>

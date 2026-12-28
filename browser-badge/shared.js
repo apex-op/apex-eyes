@@ -197,6 +197,7 @@
     });
     let confirmTimerId = null;
     let errorTimerId = null;
+    let runId = 0;
 
     function clearAllTimers() {
       if (confirmTimerId !== null) {
@@ -218,6 +219,7 @@
     }
 
     function resetToIdle() {
+      runId += 1;
       clearAllTimers();
       return setState({
         status: "idle",
@@ -234,6 +236,7 @@
     }
 
     function markStopped() {
+      runId += 1;
       clearAllTimers();
       return setState({
         status: "stopped",
@@ -247,6 +250,7 @@
         return state;
       }
       if (state.status === "idle" || state.status === "error") {
+        runId += 1;
         clearAllTimers();
         setState({
           status: "confirming",
@@ -263,6 +267,7 @@
       }
 
       // Click 2 within confirmation window -> send kill command to service worker.
+      const currentRunId = ++runId;
       clearAllTimers();
       setState({
         status: "stopping",
@@ -274,11 +279,18 @@
       try {
         response = await sendKill();
       } catch (_err) {
+        if (currentRunId !== runId) {
+          return state;
+        }
         response = {
           ok: false,
           code: KILL_ERROR_CODES.NETWORK_ERROR,
           error: "Could not communicate with extension service worker.",
         };
+      }
+
+      if (currentRunId !== runId) {
+        return state;
       }
 
       if (response && response.ok === true) {
@@ -305,6 +317,7 @@
     }
 
     function destroy() {
+      runId += 1;
       clearAllTimers();
     }
 

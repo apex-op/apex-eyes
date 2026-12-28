@@ -185,6 +185,19 @@ def test_static_security_invariants_and_apex_slate_theme() -> None:
     ):
         assert token in popup_html, f"Expected Apex Slate token/element {token!r} in popup.html"
 
+    # Accessibility & zero-flash initial state invariants (UNIT-11).
+    status_chip_match = re.search(r'<span\b[^>]*\bid="status-chip"[^>]*>', popup_html)
+    assert status_chip_match is not None, "#status-chip element missing from popup.html"
+    status_chip_tag = status_chip_match.group(0)
+    assert 'role="status"' in status_chip_tag
+    assert 'aria-live="polite"' in status_chip_tag
+    assert 'aria-atomic="true"' in status_chip_tag
+    assert '<span class="status-dot" aria-hidden="true"></span>' in popup_html
+
+    settings_panel_match = re.search(r'<section\b[^>]*\bid="settings-panel"[^>]*>', popup_html)
+    assert settings_panel_match is not None, "#settings-panel element missing from popup.html"
+    assert re.search(r"\bhidden\b", settings_panel_match.group(0)) is not None
+
 
 def test_shared_validators_and_kill_switch_state_machine() -> None:
     result = _run_node_json(
@@ -665,197 +678,384 @@ def test_service_worker_sender_isolation_live_status_and_shutdown() -> None:
     assert "fixture-kill-token-value" not in json.dumps(result["localStatus"])
 
 
-def test_popup_one_click_save_settings_collapse_live_status_and_kill_switch() -> None:
+_POPUP_HARNESS_JS = r"""
+const fs = require("fs");
+const vm = require("vm");
+const sharedCode = fs.readFileSync("./shared.js", "utf8");
+const popupCode = fs.readFileSync("./popup.js", "utf8");
+
+function makeDeferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function makeEl(id, tag = "div") {
+  const attrs = {};
+  const listeners = {};
+  const el = {
+    id,
+    tagName: tag.toUpperCase(),
+    className: "",
+    value: "",
+    textContent: "",
+    disabled: false,
+    hidden: false,
+    focusCalls: 0,
+    children: [],
+    focus() {
+      this.focusCalls += 1;
+    },
+    get firstChild() {
+      return this.children.length > 0 ? this.children[0] : null;
+    },
+    appendChild(child) {
+      this.children.push(child);
+      return child;
+    },
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx !== -1) this.children.splice(idx, 1);
+      return child;
+    },
+    setAttribute(k, v) { attrs[k] = String(v); },
+    getAttribute(k) {
+      return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null;
+    },
+    removeAttribute(k) { delete attrs[k]; },
+    addEventListener(type, fn) {
+      if (!listeners[type]) listeners[type] = [];
+      listeners[type].push(fn);
+    },
+    async dispatch(type, evt = {}) {
+      for (const fn of listeners[type] || []) {
+        await fn(evt);
+      }
+    },
+    dispatchNoWait(type, evt = {}) {
+      const promises = [];
+      for (const fn of listeners[type] || []) {
+        promises.push(Promise.resolve(fn(evt)));
+      }
+      return Promise.all(promises);
+    },
+  };
+  return el;
+}
+
+function createPopupHarness({
+  initialStorage = {},
+  initialPermissions = [],
+  liveResponse,
+  killResponse,
+  onSendMessage,
+  onStorageGet,
+  onStorageSet,
+  onStorageRemove,
+  onPermRequest,
+  onPermRemove,
+  onPermGetAll,
+} = {}) {
+  const storageData = { ...initialStorage };
+  const grantedPerms = new Set(initialPermissions);
+  const events = [];
+  const removedPermissionCalls = [];
+  const timers = new Map();
+  let nextTimerId = 1;
+  let liveCalls = 0;
+
+  const elements = {
+    "config-form": makeEl("config-form", "form"),
+    "settings-panel": makeEl("settings-panel", "section"),
+    "settings-toggle": makeEl("settings-toggle", "button"),
+    "origin-input": makeEl("origin-input", "input"),
+    "token-input": makeEl("token-input", "input"),
+    "token-hint": makeEl("token-hint", "div"),
+    "save-btn": makeEl("save-btn", "button"),
+    "clear-btn": makeEl("clear-btn", "button"),
+    "refresh-btn": makeEl("refresh-btn", "button"),
+    "status-chip": makeEl("status-chip", "span"),
+    "status-chip-label": makeEl("status-chip-label", "span"),
+    "origin-caption": makeEl("origin-caption", "p"),
+    "repos-list": makeEl("repos-list", "div"),
+    "repos-empty": makeEl("repos-empty", "p"),
+    "status-message": makeEl("status-message", "p"),
+    "kill-btn": makeEl("kill-btn", "button"),
+  };
+  // Match popup.html initial DOM state.
+  elements["settings-panel"].hidden = true;
+  elements["settings-toggle"].setAttribute("aria-expanded", "false");
+  const docListeners = {};
+
+  const sandbox = {
+    URL,
+    setTimeout(fn, ms) {
+      const id = nextTimerId++;
+      timers.set(id, { fn, ms });
+      return id;
+    },
+    clearTimeout(id) { timers.delete(id); },
+    document: {
+      getElementById: (id) => elements[id] || null,
+      createElement: (tag) => makeEl("", tag),
+      addEventListener(type, fn) {
+        if (!docListeners[type]) docListeners[type] = [];
+        docListeners[type].push(fn);
+      },
+    },
+    chrome: {
+      runtime: {
+        lastError: null,
+        sendMessage(payload, cb) {
+          const shared = sandbox.ApexEyesShared;
+          if (onSendMessage) {
+            const handled = onSendMessage(payload, cb, {
+              shared,
+              storageData,
+              grantedPerms,
+              nextLiveCall: () => {
+                liveCalls += 1;
+                return liveCalls;
+              },
+            });
+            if (handled === true) {
+              return;
+            }
+          }
+          if (payload.type === shared.MSG.GET_STATUS) {
+            const rawOrigin = storageData[shared.STORAGE_KEYS.ORIGIN] || "";
+            const rawToken = storageData[shared.STORAGE_KEYS.KILL_TOKEN] || "";
+            const oCheck = shared.validateOrigin(rawOrigin);
+            const tCheck = shared.validateKillToken(rawToken);
+            const hasPerm = oCheck.ok && grantedPerms.has(oCheck.permissionPattern);
+            cb({
+              ok: true,
+              configured: oCheck.ok && tCheck.ok,
+              origin: oCheck.ok ? oCheck.origin : null,
+              permissionPattern: oCheck.ok ? oCheck.permissionPattern : null,
+              hasToken: tCheck.ok,
+              hasPermission: hasPerm,
+            });
+            return;
+          }
+          if (payload.type === shared.MSG.CHECK_DAEMON_STATUS) {
+            liveCalls += 1;
+            cb(typeof liveResponse === "function" ? liveResponse(liveCalls) : liveResponse);
+            return;
+          }
+          if (payload.type === shared.MSG.KILL_FUNNEL) {
+            const resp =
+              typeof killResponse === "function"
+                ? killResponse()
+                : killResponse || { ok: true, status: 200 };
+            cb(resp);
+            return;
+          }
+          cb({ ok: false, error: "unknown" });
+        },
+      },
+      storage: {
+        local: {
+          async get(keys) {
+            if (onStorageGet) {
+              return onStorageGet(keys, storageData);
+            }
+            const out = {};
+            for (const k of keys) {
+              if (Object.prototype.hasOwnProperty.call(storageData, k)) {
+                out[k] = storageData[k];
+              }
+            }
+            return out;
+          },
+          async set(obj) {
+            events.push("storage.set");
+            if (onStorageSet) {
+              return onStorageSet(obj, storageData);
+            }
+            Object.assign(storageData, obj);
+          },
+          async remove(keys) {
+            events.push("storage.remove");
+            if (onStorageRemove) {
+              return onStorageRemove(keys, storageData);
+            }
+            for (const k of keys) delete storageData[k];
+          },
+        },
+      },
+      permissions: {
+        async getAll() {
+          if (onPermGetAll) {
+            return onPermGetAll(grantedPerms);
+          }
+          return { origins: Array.from(grantedPerms) };
+        },
+        async request(req) {
+          events.push("permissions.request");
+          if (onPermRequest) return onPermRequest(req, grantedPerms, storageData);
+          for (const o of req.origins || []) grantedPerms.add(o);
+          return true;
+        },
+        async remove(req) {
+          events.push("permissions.remove");
+          removedPermissionCalls.push(Array.from(req.origins || []));
+          if (onPermRemove) return onPermRemove(req, grantedPerms);
+          for (const o of req.origins || []) grantedPerms.delete(o);
+          return true;
+        },
+      },
+    },
+  };
+  sandbox.globalThis = sandbox;
+  sandbox.self = sandbox;
+
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext(sharedCode, ctx, { filename: "shared.js" });
+  vm.runInContext(popupCode, ctx, { filename: "popup.js" });
+
+  return {
+    elements,
+    docListeners,
+    storageData,
+    grantedPerms,
+    events,
+    removedPermissionCalls,
+    timers,
+    getLiveCalls: () => liveCalls,
+    dispatchKeydown(key) {
+      let prevented = false;
+      const evt = {
+        key,
+        preventDefault() {
+          prevented = true;
+        },
+      };
+      for (const fn of docListeners.keydown || []) {
+        fn(evt);
+      }
+      return prevented;
+    },
+    async flush() {
+      for (let i = 0; i < 3; i += 1) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+    },
+  };
+}
+"""
+
+
+def test_kill_switch_controller_run_id_race_guard() -> None:
     result = _run_node_json(
         """
-        const fs = require("fs");
-        const vm = require("vm");
-        const sharedCode = fs.readFileSync("./shared.js", "utf8");
-        const popupCode = fs.readFileSync("./popup.js", "utf8");
+        const shared = require("./shared.js");
 
-        function makeEl(id, tag = "div") {
-          const attrs = {};
-          const listeners = {};
-          const el = {
-            id,
-            tagName: tag.toUpperCase(),
-            className: "",
-            value: "",
-            textContent: "",
-            disabled: false,
-            hidden: false,
-            children: [],
-            get firstChild() {
-              return this.children.length > 0 ? this.children[0] : null;
-            },
-            appendChild(child) {
-              this.children.push(child);
-              return child;
-            },
-            removeChild(child) {
-              const idx = this.children.indexOf(child);
-              if (idx !== -1) this.children.splice(idx, 1);
-              return child;
-            },
-            setAttribute(k, v) { attrs[k] = String(v); },
-            getAttribute(k) {
-              return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null;
-            },
-            removeAttribute(k) { delete attrs[k]; },
-            addEventListener(type, fn) {
-              if (!listeners[type]) listeners[type] = [];
-              listeners[type].push(fn);
-            },
-            async dispatch(type, evt = {}) {
-              for (const fn of listeners[type] || []) {
-                await fn(evt);
-              }
-            },
-          };
-          return el;
+        function makeDeferred() {
+          let resolve;
+          let reject;
+          const promise = new Promise((res, rej) => {
+            resolve = res;
+            reject = rej;
+          });
+          return { promise, resolve, reject };
         }
 
-        function createPopupHarness({
-          initialStorage = {},
-          initialPermissions = [],
-          liveResponse,
-          killResponse,
-          onPermRequest,
-        }) {
-          const storageData = { ...initialStorage };
-          const grantedPerms = new Set(initialPermissions);
-          const events = [];
-          const timers = new Map();
-          let nextTimerId = 1;
-          let liveCalls = 0;
-
-          const elements = {
-            "config-form": makeEl("config-form", "form"),
-            "settings-panel": makeEl("settings-panel", "section"),
-            "settings-toggle": makeEl("settings-toggle", "button"),
-            "origin-input": makeEl("origin-input", "input"),
-            "token-input": makeEl("token-input", "input"),
-            "token-hint": makeEl("token-hint", "div"),
-            "clear-btn": makeEl("clear-btn", "button"),
-            "refresh-btn": makeEl("refresh-btn", "button"),
-            "status-chip": makeEl("status-chip", "span"),
-            "status-chip-label": makeEl("status-chip-label", "span"),
-            "origin-caption": makeEl("origin-caption", "p"),
-            "repos-list": makeEl("repos-list", "div"),
-            "repos-empty": makeEl("repos-empty", "p"),
-            "status-message": makeEl("status-message", "p"),
-            "kill-btn": makeEl("kill-btn", "button"),
-          };
-          const docListeners = {};
-
-          const sandbox = {
-            URL,
-            setTimeout(fn, ms) {
-              const id = nextTimerId++;
-              timers.set(id, { fn, ms });
-              return id;
-            },
-            clearTimeout(id) { timers.delete(id); },
-            document: {
-              getElementById: (id) => elements[id] || null,
-              createElement: (tag) => makeEl("", tag),
-              addEventListener(type, fn) {
-                if (!docListeners[type]) docListeners[type] = [];
-                docListeners[type].push(fn);
-              },
-            },
-            chrome: {
-              runtime: {
-                lastError: null,
-                sendMessage(payload, cb) {
-                  const shared = sandbox.ApexEyesShared;
-                  if (payload.type === shared.MSG.GET_STATUS) {
-                    const rawOrigin = storageData[shared.STORAGE_KEYS.ORIGIN] || "";
-                    const rawToken = storageData[shared.STORAGE_KEYS.KILL_TOKEN] || "";
-                    const oCheck = shared.validateOrigin(rawOrigin);
-                    const tCheck = shared.validateKillToken(rawToken);
-                    const hasPerm = oCheck.ok && grantedPerms.has(oCheck.permissionPattern);
-                    cb({
-                      ok: true,
-                      configured: oCheck.ok && tCheck.ok,
-                      origin: oCheck.ok ? oCheck.origin : null,
-                      permissionPattern: oCheck.ok ? oCheck.permissionPattern : null,
-                      hasToken: tCheck.ok,
-                      hasPermission: hasPerm,
-                    });
-                    return;
-                  }
-                  if (payload.type === shared.MSG.CHECK_DAEMON_STATUS) {
-                    liveCalls += 1;
-                    cb(typeof liveResponse === "function" ? liveResponse(liveCalls) : liveResponse);
-                    return;
-                  }
-                  if (payload.type === shared.MSG.KILL_FUNNEL) {
-                    cb(killResponse || { ok: true, status: 200 });
-                    return;
-                  }
-                  cb({ ok: false, error: "unknown" });
-                },
-              },
-              storage: {
-                local: {
-                  async get(keys) {
-                    const out = {};
-                    for (const k of keys) {
-                      if (Object.prototype.hasOwnProperty.call(storageData, k)) {
-                        out[k] = storageData[k];
-                      }
-                    }
-                    return out;
-                  },
-                  async set(obj) {
-                    events.push("storage.set");
-                    Object.assign(storageData, obj);
-                  },
-                  async remove(keys) {
-                    events.push("storage.remove");
-                    for (const k of keys) delete storageData[k];
-                  },
-                },
-              },
-              permissions: {
-                async request(req) {
-                  events.push("permissions.request");
-                  if (onPermRequest) return onPermRequest(req, grantedPerms, storageData);
-                  for (const o of req.origins || []) grantedPerms.add(o);
-                  return true;
-                },
-                async remove(req) {
-                  events.push("permissions.remove");
-                  for (const o of req.origins || []) grantedPerms.delete(o);
-                  return true;
-                },
-              },
-            },
-          };
-          sandbox.globalThis = sandbox;
-          sandbox.self = sandbox;
-
-          const ctx = vm.createContext(sandbox);
-          vm.runInContext(sharedCode, ctx, { filename: "shared.js" });
-          vm.runInContext(popupCode, ctx, { filename: "popup.js" });
-
-          return {
-            elements,
-            docListeners,
-            storageData,
-            grantedPerms,
-            events,
-            timers,
-            getLiveCalls: () => liveCalls,
-            async flush() {
-              for (let i = 0; i < 6; i += 1) {
-                await Promise.resolve();
-              }
-            },
-          };
+        async function flush() {
+          for (let i = 0; i < 8; i += 1) {
+            await Promise.resolve();
+          }
         }
 
+        (async () => {
+          const invalidators = ["resetToIdle", "markStopped", "destroy"];
+          const settlements = ["resolveOk", "resolveFail", "reject"];
+          const matrix = {};
+
+          for (const inv of invalidators) {
+            for (const settle of settlements) {
+              const deferred = makeDeferred();
+              const timers = new Map();
+              let nextTimerId = 1;
+              let stateEventsAfterInvalidation = 0;
+              let globalStoppedCalls = 0;
+              let invalidated = false;
+
+              const ctrl = shared.createKillSwitchController({
+                sendKill: () => deferred.promise,
+                setTimer: (fn, ms) => {
+                  const id = nextTimerId++;
+                  timers.set(id, { fn, ms });
+                  return id;
+                },
+                clearTimer: (id) => timers.delete(id),
+                onStateChange: () => {
+                  if (invalidated) stateEventsAfterInvalidation += 1;
+                },
+                onGlobalStopped: () => {
+                  globalStoppedCalls += 1;
+                },
+              });
+
+              await ctrl.handleClick(); // idle -> confirming
+              const click2Promise = ctrl.handleClick(); // confirming -> stopping
+              await flush();
+
+              ctrl[inv]();
+              invalidated = true;
+              const statusBeforeSettle = ctrl.getState().status;
+
+              if (settle === "resolveOk") {
+                deferred.resolve({ ok: true, status: 200 });
+              } else if (settle === "resolveFail") {
+                deferred.resolve({ ok: false, code: "HTTP_ERROR", status: 500 });
+              } else {
+                deferred.reject(new Error("worker crashed"));
+              }
+
+              await click2Promise;
+              await flush();
+
+              matrix[`${inv}:${settle}`] = {
+                statusBeforeSettle,
+                statusAfterSettle: ctrl.getState().status,
+                stateEventsAfterInvalidation,
+                globalStoppedCalls,
+                pendingTimers: timers.size,
+              };
+            }
+          }
+
+          process.stdout.write(JSON.stringify({ matrix }));
+        })();
+        """
+    )
+
+    expected_status = {
+        "resetToIdle": "idle",
+        "markStopped": "stopped",
+        "destroy": "stopping",
+    }
+    for inv, expected in expected_status.items():
+        for settle in ("resolveOk", "resolveFail", "reject"):
+            entry = result["matrix"][f"{inv}:{settle}"]
+            assert entry == {
+                "statusBeforeSettle": expected,
+                "statusAfterSettle": expected,
+                "stateEventsAfterInvalidation": 0,
+                "globalStoppedCalls": 0,
+                "pendingTimers": 0,
+            }, f"Race leaked for {inv}:{settle}: {entry}"
+
+
+def test_popup_one_click_save_settings_collapse_live_status_and_kill_switch() -> None:
+    result = _run_node_json(
+        _POPUP_HARNESS_JS
+        + """
         (async () => {
           // Scenario 1: Unconfigured popup -> Settings expanded -> 1-click Save persists
           // strictly BEFORE permissions.request.
@@ -1100,4 +1300,850 @@ def test_popup_one_click_save_settings_collapse_live_status_and_kill_switch() ->
         "chipLabel": "OFF",
         "chipState": "off",
         "reposHidden": True,
+    }
+
+
+def test_popup_status_request_seq_out_of_order_and_http_503() -> None:
+    result = _run_node_json(
+        _POPUP_HARNESS_JS
+        + """
+        (async () => {
+          const baseConfig = {
+            initialStorage: {
+              apexEyesOrigin: "https://old.example.test",
+              apexEyesKillToken: "fixture-kill-token-value",
+              apexEyesPermissionOrigin: "https://old.example.test/*",
+            },
+            initialPermissions: ["https://old.example.test/*"],
+          };
+
+          // 1. Slow CHECK_DAEMON_STATUS superseded by Save must not overwrite new origin.
+          const saveLiveCallbacks = [];
+          const hSave = createPopupHarness({
+            ...baseConfig,
+            onSendMessage(payload, cb, { shared }) {
+              if (payload.type === shared.MSG.CHECK_DAEMON_STATUS) {
+                saveLiveCallbacks.push(cb);
+                return true;
+              }
+              return false;
+            },
+          });
+          await hSave.flush();
+          // Initial live check is still in flight (saveLiveCallbacks[0]).
+          hSave.elements["origin-input"].value = "https://new.example.test";
+          const savePromise = hSave.elements["config-form"].dispatchNoWait("submit", {
+            preventDefault() {},
+          });
+          await hSave.flush();
+          // Resolve the NEW origin's live check first, then resolve the stale OLD check late.
+          saveLiveCallbacks[1]({ ok: true, active: true, repos: ["new-repo"], status: 200 });
+          await savePromise;
+          await hSave.flush();
+          saveLiveCallbacks[0]({ ok: true, active: true, repos: ["stale-old-repo"], status: 200 });
+          await hSave.flush();
+          const supersededBySave = {
+            chipLabel: hSave.elements["status-chip-label"].textContent,
+            chipState: hSave.elements["status-chip"].getAttribute("data-state"),
+            repos: hSave.elements["repos-list"].children.map((c) => c.textContent),
+            refreshDisabled: hSave.elements["refresh-btn"].disabled,
+          };
+
+          // 2. Slow CHECK_DAEMON_STATUS superseded by Clear must not overwrite Not configured
+          //    or re-enable Refresh.
+          const clearLiveCallbacks = [];
+          const hClear = createPopupHarness({
+            ...baseConfig,
+            onSendMessage(payload, cb, { shared }) {
+              if (payload.type === shared.MSG.CHECK_DAEMON_STATUS) {
+                clearLiveCallbacks.push(cb);
+                return true;
+              }
+              return false;
+            },
+          });
+          await hClear.flush();
+          await hClear.elements["clear-btn"].dispatch("click");
+          await hClear.flush();
+          clearLiveCallbacks[0]({ ok: true, active: true, repos: ["stale-repo"], status: 200 });
+          await hClear.flush();
+          const supersededByClear = {
+            chipLabel: hClear.elements["status-chip-label"].textContent,
+            chipState: hClear.elements["status-chip"].getAttribute("data-state"),
+            refreshDisabled: hClear.elements["refresh-btn"].disabled,
+            reposHidden: hClear.elements["repos-list"].hidden,
+          };
+
+          // 3. Slow CHECK_DAEMON_STATUS superseded by confirmed Kill Switch must not
+          //    overwrite OFF or leave refreshBtn stuck disabled.
+          const killLiveCallbacks = [];
+          const hKill = createPopupHarness({
+            ...baseConfig,
+            killResponse: { ok: true, status: 200 },
+            onSendMessage(payload, cb, { shared }) {
+              if (payload.type === shared.MSG.CHECK_DAEMON_STATUS) {
+                killLiveCallbacks.push(cb);
+                return true;
+              }
+              return false;
+            },
+          });
+          await hKill.flush();
+          const refreshDisabledBeforeKill = hKill.elements["refresh-btn"].disabled;
+          await hKill.elements["kill-btn"].dispatch("click");
+          await hKill.elements["kill-btn"].dispatch("click");
+          await hKill.flush();
+          const afterKillBeforeLateCheck = {
+            chipLabel: hKill.elements["status-chip-label"].textContent,
+            chipState: hKill.elements["status-chip"].getAttribute("data-state"),
+            refreshDisabled: hKill.elements["refresh-btn"].disabled,
+          };
+          killLiveCallbacks[0]({ ok: true, active: true, repos: ["stale-on"], status: 200 });
+          await hKill.flush();
+          const afterLateCheckPostKill = {
+            chipLabel: hKill.elements["status-chip-label"].textContent,
+            chipState: hKill.elements["status-chip"].getAttribute("data-state"),
+            refreshDisabled: hKill.elements["refresh-btn"].disabled,
+            reposHidden: hKill.elements["repos-list"].hidden,
+          };
+
+          // 4. Slow CHECK_DAEMON_STATUS superseded by a newer Refresh must not re-enable
+          //    refreshBtn prematurely or overwrite the newer result.
+          const overlapCallbacks = [];
+          const hOverlap = createPopupHarness({
+            ...baseConfig,
+            onSendMessage(payload, cb, { shared }) {
+              if (payload.type === shared.MSG.CHECK_DAEMON_STATUS) {
+                overlapCallbacks.push(cb);
+                return true;
+              }
+              return false;
+            },
+          });
+          await hOverlap.flush();
+          // Trigger a second refresh while the first is still in flight.
+          hOverlap.elements["refresh-btn"].dispatchNoWait("click");
+          await hOverlap.flush();
+          // Older check settles FIRST while newer check is still in flight.
+          overlapCallbacks[0]({ ok: true, active: true, repos: ["older-repo"], status: 200 });
+          await hOverlap.flush();
+          const midOverlap = {
+            chipLabel: hOverlap.elements["status-chip-label"].textContent,
+            chipState: hOverlap.elements["status-chip"].getAttribute("data-state"),
+            refreshDisabled: hOverlap.elements["refresh-btn"].disabled,
+          };
+          // Newer check now settles.
+          overlapCallbacks[1]({ ok: true, active: true, repos: ["newer-repo"], status: 200 });
+          await hOverlap.flush();
+          const afterOverlap = {
+            chipLabel: hOverlap.elements["status-chip-label"].textContent,
+            chipState: hOverlap.elements["status-chip"].getAttribute("data-state"),
+            repos: hOverlap.elements["repos-list"].children.map((c) => c.textContent),
+            refreshDisabled: hOverlap.elements["refresh-btn"].disabled,
+          };
+
+          // 5. HTTP 503 renders Error 503 (data-state="error"), NOT OFF;
+          //    502, 504, and NETWORK_ERROR render OFF.
+          const statusCodes = [
+            {
+              key: "http503",
+              resp: { ok: false, code: "HTTP_ERROR", status: 503, error: "Server busy (503)." },
+            },
+            {
+              key: "http502",
+              resp: { ok: false, code: "HTTP_ERROR", status: 502, error: "Bad Gateway" },
+            },
+            {
+              key: "http504",
+              resp: { ok: false, code: "HTTP_ERROR", status: 504, error: "Gateway Timeout" },
+            },
+            {
+              key: "netErr",
+              resp: { ok: false, code: "NETWORK_ERROR", error: "Unreachable" },
+            },
+          ];
+          const statusRender = {};
+          for (const item of statusCodes) {
+            const h = createPopupHarness({ ...baseConfig, liveResponse: item.resp });
+            await h.flush();
+            statusRender[item.key] = {
+              chipLabel: h.elements["status-chip-label"].textContent,
+              chipState: h.elements["status-chip"].getAttribute("data-state"),
+              emptyText: h.elements["repos-empty"].textContent,
+            };
+          }
+
+          process.stdout.write(JSON.stringify({
+            supersededBySave,
+            supersededByClear,
+            refreshDisabledBeforeKill,
+            afterKillBeforeLateCheck,
+            afterLateCheckPostKill,
+            midOverlap,
+            afterOverlap,
+            statusRender,
+          }));
+        })();
+        """
+    )
+
+    assert result["supersededBySave"] == {
+        "chipLabel": "ON",
+        "chipState": "on",
+        "repos": ["new-repo"],
+        "refreshDisabled": False,
+    }
+    assert result["supersededByClear"] == {
+        "chipLabel": "Not configured",
+        "chipState": "setup",
+        "refreshDisabled": True,
+        "reposHidden": True,
+    }
+    assert result["refreshDisabledBeforeKill"] is True
+    assert result["afterKillBeforeLateCheck"] == {
+        "chipLabel": "OFF",
+        "chipState": "off",
+        "refreshDisabled": False,
+    }
+    assert result["afterLateCheckPostKill"] == {
+        "chipLabel": "OFF",
+        "chipState": "off",
+        "refreshDisabled": False,
+        "reposHidden": True,
+    }
+    assert result["midOverlap"] == {
+        "chipLabel": "Checking…",
+        "chipState": "checking",
+        "refreshDisabled": True,
+    }
+    assert result["afterOverlap"] == {
+        "chipLabel": "ON",
+        "chipState": "on",
+        "repos": ["newer-repo"],
+        "refreshDisabled": False,
+    }
+
+    assert result["statusRender"]["http503"] == {
+        "chipLabel": "Error 503",
+        "chipState": "error",
+        "emptyText": "Server busy (503).",
+    }
+    for key in ("http502", "http504", "netErr"):
+        assert result["statusRender"][key]["chipLabel"] == "OFF"
+        assert result["statusRender"][key]["chipState"] == "off"
+
+
+def test_popup_orphaned_permissions_auth_recovery_and_kill_reset_on_save() -> None:
+    result = _run_node_json(
+        _POPUP_HARNESS_JS
+        + """
+        (async () => {
+          // 1. Orphaned host permissions revoked on Save (keeping active) and on Clear;
+          //    no spurious permissions.remove when no orphans exist.
+          const hOrphan = createPopupHarness({
+            initialStorage: {
+              apexEyesOrigin: "https://active.example.test",
+              apexEyesKillToken: "fixture-kill-token-value",
+              apexEyesPermissionOrigin: "https://active.example.test/*",
+            },
+            initialPermissions: [
+              "https://active.example.test/*",
+              "https://orphan-a.example.test/*",
+              "https://orphan-b.example.test/*",
+            ],
+            liveResponse: { ok: true, active: true, repos: ["apex-eyes"], status: 200 },
+          });
+          await hOrphan.flush();
+          hOrphan.elements["origin-input"].value = "https://active.example.test";
+          await hOrphan.elements["config-form"].dispatch("submit", { preventDefault() {} });
+          await hOrphan.flush();
+          const afterSaveOrphans = {
+            granted: Array.from(hOrphan.grantedPerms).sort(),
+            removedCalls: hOrphan.removedPermissionCalls.map((c) => c.slice().sort()),
+          };
+
+          // Re-saving same origin with zero orphans must NOT invoke permissions.remove.
+          const prevRemoveCount = hOrphan.removedPermissionCalls.length;
+          await hOrphan.elements["config-form"].dispatch("submit", { preventDefault() {} });
+          await hOrphan.flush();
+          const noSpuriousRemoveOnSave = hOrphan.removedPermissionCalls.length === prevRemoveCount;
+
+          // Inject an extra orphan into grantedPerms and verify Clear revokes ALL origins.
+          hOrphan.grantedPerms.add("https://stray-orphan.example.test/*");
+          await hOrphan.elements["clear-btn"].dispatch("click");
+          await hOrphan.flush();
+          const afterClearAll = {
+            granted: Array.from(hOrphan.grantedPerms),
+            lastRemoved: hOrphan.removedPermissionCalls[hOrphan.removedPermissionCalls.length - 1]
+              .slice()
+              .sort(),
+          };
+
+          // Clearing again when nothing is granted must NOT call permissions.remove.
+          const removeCountAfterClear = hOrphan.removedPermissionCalls.length;
+          await hOrphan.elements["clear-btn"].dispatch("click");
+          await hOrphan.flush();
+          const noSpuriousRemoveOnClear =
+            hOrphan.removedPermissionCalls.length === removeCountAfterClear;
+
+          // 2. Stale auth error recovery vs preserving Save's "Saved..." message.
+          let liveStep = 0;
+          const liveSteps = [
+            { ok: false, code: "AUTH_ERROR", status: 401, error: "Kill token unauthorized." },
+            { ok: true, active: true, repos: ["apex-eyes"], status: 200 },
+            { ok: false, code: "AUTH_ERROR", status: 401, error: "Kill token unauthorized." },
+            { ok: false, code: "HTTP_ERROR", status: 502, error: "Bad Gateway" },
+            { ok: false, code: "AUTH_ERROR", status: 401, error: "Kill token unauthorized." },
+            { ok: false, code: "HTTP_ERROR", status: 503, error: "Saturated" },
+            { ok: true, active: true, repos: ["apex-eyes"], status: 200 },
+          ];
+          const hAuth = createPopupHarness({
+            initialStorage: {
+              apexEyesOrigin: "https://eyes.example.test",
+              apexEyesKillToken: "fixture-kill-token-value",
+              apexEyesPermissionOrigin: "https://eyes.example.test/*",
+            },
+            initialPermissions: ["https://eyes.example.test/*"],
+            liveResponse: () => liveSteps[liveStep++],
+          });
+          await hAuth.flush();
+          const authShown = {
+            msg: hAuth.elements["status-message"].textContent,
+            tone: hAuth.elements["status-message"].getAttribute("data-tone"),
+          };
+          await hAuth.elements["refresh-btn"].dispatch("click");
+          await hAuth.flush();
+          const clearedBy200 = {
+            msg: hAuth.elements["status-message"].textContent,
+            tone: hAuth.elements["status-message"].getAttribute("data-tone"),
+          };
+          await hAuth.elements["refresh-btn"].dispatch("click");
+          await hAuth.flush();
+          await hAuth.elements["refresh-btn"].dispatch("click");
+          await hAuth.flush();
+          const clearedBy502 = {
+            msg: hAuth.elements["status-message"].textContent,
+            tone: hAuth.elements["status-message"].getAttribute("data-tone"),
+          };
+          await hAuth.elements["refresh-btn"].dispatch("click");
+          await hAuth.flush();
+          await hAuth.elements["refresh-btn"].dispatch("click");
+          await hAuth.flush();
+          const clearedBy503 = {
+            msg: hAuth.elements["status-message"].textContent,
+            tone: hAuth.elements["status-message"].getAttribute("data-tone"),
+            chipLabel: hAuth.elements["status-chip-label"].textContent,
+          };
+          // Save message survives subsequent 200 ON live check.
+          hAuth.elements["origin-input"].value = "https://eyes.example.test";
+          await hAuth.elements["config-form"].dispatch("submit", { preventDefault() {} });
+          await hAuth.flush();
+          const savedMsgPreserved = {
+            msg: hAuth.elements["status-message"].textContent,
+            tone: hAuth.elements["status-message"].getAttribute("data-tone"),
+            chipLabel: hAuth.elements["status-chip-label"].textContent,
+          };
+
+          // 3. Kill controller reset on Save (confirming, stopped, and stopping).
+          const killResetResults = {};
+
+          // 3a. confirming -> Save -> idle
+          const hKillConfirm = createPopupHarness({
+            initialStorage: {
+              apexEyesOrigin: "https://eyes.example.test",
+              apexEyesKillToken: "fixture-kill-token-value",
+              apexEyesPermissionOrigin: "https://eyes.example.test/*",
+            },
+            initialPermissions: ["https://eyes.example.test/*"],
+            liveResponse: { ok: true, active: true, repos: ["apex-eyes"], status: 200 },
+          });
+          await hKillConfirm.flush();
+          await hKillConfirm.elements["kill-btn"].dispatch("click");
+          await hKillConfirm.elements["config-form"].dispatch("submit", { preventDefault() {} });
+          await hKillConfirm.flush();
+          killResetResults.fromConfirming = {
+            btnText: hKillConfirm.elements["kill-btn"].textContent,
+            btnState: hKillConfirm.elements["kill-btn"].getAttribute("data-state"),
+            btnDisabled: hKillConfirm.elements["kill-btn"].disabled,
+          };
+
+          // 3b. stopped -> Save (even when daemon returns OFF) -> idle
+          const hKillStopped = createPopupHarness({
+            initialStorage: {
+              apexEyesOrigin: "https://eyes.example.test",
+              apexEyesKillToken: "fixture-kill-token-value",
+              apexEyesPermissionOrigin: "https://eyes.example.test/*",
+            },
+            initialPermissions: ["https://eyes.example.test/*"],
+            liveResponse: { ok: false, code: "HTTP_ERROR", status: 502, error: "Bad Gateway" },
+            killResponse: { ok: true, status: 200 },
+          });
+          await hKillStopped.flush();
+          await hKillStopped.elements["kill-btn"].dispatch("click");
+          await hKillStopped.elements["kill-btn"].dispatch("click");
+          await hKillStopped.flush();
+          await hKillStopped.elements["config-form"].dispatch("submit", { preventDefault() {} });
+          await hKillStopped.flush();
+          killResetResults.fromStopped = {
+            btnText: hKillStopped.elements["kill-btn"].textContent,
+            btnState: hKillStopped.elements["kill-btn"].getAttribute("data-state"),
+            btnDisabled: hKillStopped.elements["kill-btn"].disabled,
+          };
+
+          // 3c. stopping (deferred sendKill) -> Save -> late sendKill({ ok: true }) ignored
+          let deferredKillCb = null;
+          const hKillStopping = createPopupHarness({
+            initialStorage: {
+              apexEyesOrigin: "https://eyes.example.test",
+              apexEyesKillToken: "fixture-kill-token-value",
+              apexEyesPermissionOrigin: "https://eyes.example.test/*",
+            },
+            initialPermissions: ["https://eyes.example.test/*"],
+            liveResponse: { ok: true, active: true, repos: ["apex-eyes"], status: 200 },
+            onSendMessage(payload, cb, { shared }) {
+              if (payload.type === shared.MSG.KILL_FUNNEL) {
+                deferredKillCb = cb;
+                return true;
+              }
+              return false;
+            },
+          });
+          await hKillStopping.flush();
+          await hKillStopping.elements["kill-btn"].dispatch("click");
+          hKillStopping.elements["kill-btn"].dispatchNoWait("click");
+          await hKillStopping.flush();
+          await hKillStopping.elements["config-form"].dispatch("submit", { preventDefault() {} });
+          await hKillStopping.flush();
+          // Late sendKill resolves AFTER Save already reset the kill controller!
+          deferredKillCb({ ok: true, status: 200 });
+          await hKillStopping.flush();
+          killResetResults.fromStoppingLateResolve = {
+            btnText: hKillStopping.elements["kill-btn"].textContent,
+            btnState: hKillStopping.elements["kill-btn"].getAttribute("data-state"),
+            btnDisabled: hKillStopping.elements["kill-btn"].disabled,
+            chipLabel: hKillStopping.elements["status-chip-label"].textContent,
+            chipState: hKillStopping.elements["status-chip"].getAttribute("data-state"),
+          };
+
+          process.stdout.write(JSON.stringify({
+            afterSaveOrphans,
+            noSpuriousRemoveOnSave,
+            afterClearAll,
+            noSpuriousRemoveOnClear,
+            authShown,
+            clearedBy200,
+            clearedBy502,
+            clearedBy503,
+            savedMsgPreserved,
+            killResetResults,
+          }));
+        })();
+        """
+    )
+
+    assert result["afterSaveOrphans"] == {
+        "granted": ["https://active.example.test/*"],
+        "removedCalls": [["https://orphan-a.example.test/*", "https://orphan-b.example.test/*"]],
+    }
+    assert result["noSpuriousRemoveOnSave"] is True
+    assert result["afterClearAll"] == {
+        "granted": [],
+        "lastRemoved": [
+            "https://active.example.test/*",
+            "https://stray-orphan.example.test/*",
+        ],
+    }
+    assert result["noSpuriousRemoveOnClear"] is True
+
+    assert result["authShown"] == {"msg": "Kill token unauthorized.", "tone": "error"}
+    assert result["clearedBy200"] == {"msg": "", "tone": None}
+    assert result["clearedBy502"] == {"msg": "", "tone": None}
+    assert result["clearedBy503"] == {"msg": "", "tone": None, "chipLabel": "Error 503"}
+    assert result["savedMsgPreserved"] == {
+        "msg": "Saved origin, kill token, and host permission.",
+        "tone": "ok",
+        "chipLabel": "ON",
+    }
+
+    assert result["killResetResults"]["fromConfirming"] == {
+        "btnText": "Kill Switch",
+        "btnState": "idle",
+        "btnDisabled": False,
+    }
+    assert result["killResetResults"]["fromStopped"] == {
+        "btnText": "Kill Switch",
+        "btnState": "idle",
+        "btnDisabled": False,
+    }
+    assert result["killResetResults"]["fromStoppingLateResolve"] == {
+        "btnText": "Kill Switch",
+        "btnState": "idle",
+        "btnDisabled": False,
+        "chipLabel": "ON",
+        "chipState": "on",
+    }
+
+
+def test_popup_accessibility_escape_focus_and_storage_failure_guards() -> None:
+    result = _run_node_json(
+        _POPUP_HARNESS_JS
+        + """
+        (async () => {
+          // 1. Escape preventDefault(): called during confirming, NOT called while idle.
+          const hEsc = createPopupHarness({
+            initialStorage: {
+              apexEyesOrigin: "https://eyes.example.test",
+              apexEyesKillToken: "fixture-kill-token-value",
+              apexEyesPermissionOrigin: "https://eyes.example.test/*",
+            },
+            initialPermissions: ["https://eyes.example.test/*"],
+            liveResponse: { ok: true, active: true, repos: ["apex-eyes"], status: 200 },
+          });
+          await hEsc.flush();
+          const escIdlePrevented = hEsc.dispatchKeydown("Escape");
+          await hEsc.elements["kill-btn"].dispatch("click");
+          const escConfirmingPrevented = hEsc.dispatchKeydown("Escape");
+          const escAfterBtnText = hEsc.elements["kill-btn"].textContent;
+
+          // 2. Focus restoration on Save collapse vs NOT called when permission denied keeps open.
+          const hFocusOk = createPopupHarness({
+            liveResponse: { ok: true, active: true, repos: ["apex-eyes"], status: 200 },
+          });
+          await hFocusOk.flush();
+          hFocusOk.elements["origin-input"].value = "https://eyes.example.test";
+          hFocusOk.elements["token-input"].value = "fixture-kill-token-value";
+          await hFocusOk.elements["config-form"].dispatch("submit", { preventDefault() {} });
+          await hFocusOk.flush();
+          const focusOnCollapse = {
+            settingsHidden: hFocusOk.elements["settings-panel"].hidden,
+            focusCalls: hFocusOk.elements["settings-toggle"].focusCalls,
+          };
+
+          const hFocusDenied = createPopupHarness({
+            onPermRequest: async () => false,
+          });
+          await hFocusDenied.flush();
+          hFocusDenied.elements["origin-input"].value = "https://eyes.example.test";
+          hFocusDenied.elements["token-input"].value = "fixture-kill-token-value";
+          await hFocusDenied.elements["config-form"].dispatch("submit", { preventDefault() {} });
+          await hFocusDenied.flush();
+          const focusOnDeny = {
+            settingsHidden: hFocusDenied.elements["settings-panel"].hidden,
+            focusCalls: hFocusDenied.elements["settings-toggle"].focusCalls,
+          };
+
+          // 3. Overlapping Save / Clear clicks while in flight: second click ignored,
+          //    both buttons disabled during flight and re-enabled in finally.
+          const saveGate = makeDeferred();
+          let setCalls = 0;
+          let removeCalls = 0;
+          const hBusy = createPopupHarness({
+            liveResponse: { ok: true, active: true, repos: ["apex-eyes"], status: 200 },
+            onStorageSet: async (obj, storageData) => {
+              setCalls += 1;
+              await saveGate.promise;
+              Object.assign(storageData, obj);
+            },
+            onStorageRemove: async (keys, storageData) => {
+              removeCalls += 1;
+              for (const k of keys) delete storageData[k];
+            },
+          });
+          await hBusy.flush();
+          hBusy.elements["origin-input"].value = "https://eyes.example.test";
+          hBusy.elements["token-input"].value = "fixture-kill-token-value";
+          const firstSave = hBusy.elements["config-form"].dispatchNoWait("submit", {
+            preventDefault() {},
+          });
+          await hBusy.flush();
+          const duringFlight = {
+            saveDisabled: hBusy.elements["save-btn"].disabled,
+            clearDisabled: hBusy.elements["clear-btn"].disabled,
+          };
+          // Concurrent second Save and Clear while first Save is suspended must be ignored.
+          await hBusy.elements["config-form"].dispatch("submit", { preventDefault() {} });
+          await hBusy.elements["clear-btn"].dispatch("click");
+          saveGate.resolve();
+          await firstSave;
+          await hBusy.flush();
+          const afterFlight = {
+            setCalls,
+            removeCalls,
+            saveDisabled: hBusy.elements["save-btn"].disabled,
+            clearDisabled: hBusy.elements["clear-btn"].disabled,
+          };
+
+          // 4. chrome.storage.local.set failure shows error, skips permissions.request,
+          //    does not mutate stored state, and re-enables buttons.
+          const hSetFail = createPopupHarness({
+            onStorageSet: async () => {
+              throw new Error("Quota exceeded");
+            },
+          });
+          await hSetFail.flush();
+          hSetFail.elements["origin-input"].value = "https://eyes.example.test";
+          hSetFail.elements["token-input"].value = "fixture-kill-token-value";
+          await hSetFail.elements["config-form"].dispatch("submit", { preventDefault() {} });
+          await hSetFail.flush();
+          const storageSetFail = {
+            events: hSetFail.events,
+            msg: hSetFail.elements["status-message"].textContent,
+            tone: hSetFail.elements["status-message"].getAttribute("data-tone"),
+            tokenInputPreserved: hSetFail.elements["token-input"].value,
+            saveDisabled: hSetFail.elements["save-btn"].disabled,
+            clearDisabled: hSetFail.elements["clear-btn"].disabled,
+          };
+
+          // 5. chrome.storage.local.remove failure shows error, does not clear UI/permissions
+          //    or claim Cleared, and re-enables buttons.
+          const hRemoveFail = createPopupHarness({
+            initialStorage: {
+              apexEyesOrigin: "https://eyes.example.test",
+              apexEyesKillToken: "fixture-kill-token-value",
+              apexEyesPermissionOrigin: "https://eyes.example.test/*",
+            },
+            initialPermissions: ["https://eyes.example.test/*"],
+            liveResponse: { ok: true, active: true, repos: ["apex-eyes"], status: 200 },
+            onStorageRemove: async () => {
+              throw new Error("Storage write locked");
+            },
+          });
+          await hRemoveFail.flush();
+          await hRemoveFail.elements["clear-btn"].dispatch("click");
+          await hRemoveFail.flush();
+          const storageRemoveFail = {
+            events: hRemoveFail.events,
+            msg: hRemoveFail.elements["status-message"].textContent,
+            tone: hRemoveFail.elements["status-message"].getAttribute("data-tone"),
+            originInputPreserved: hRemoveFail.elements["origin-input"].value,
+            grantedPreserved: Array.from(hRemoveFail.grantedPerms),
+            saveDisabled: hRemoveFail.elements["save-btn"].disabled,
+            clearDisabled: hRemoveFail.elements["clear-btn"].disabled,
+          };
+
+          process.stdout.write(JSON.stringify({
+            escIdlePrevented,
+            escConfirmingPrevented,
+            escAfterBtnText,
+            focusOnCollapse,
+            focusOnDeny,
+            duringFlight,
+            afterFlight,
+            storageSetFail,
+            storageRemoveFail,
+          }));
+        })();
+        """
+    )
+
+    assert result["escIdlePrevented"] is False
+    assert result["escConfirmingPrevented"] is True
+    assert result["escAfterBtnText"] == "Kill Switch"
+
+    assert result["focusOnCollapse"] == {"settingsHidden": True, "focusCalls": 1}
+    assert result["focusOnDeny"] == {"settingsHidden": False, "focusCalls": 0}
+
+    assert result["duringFlight"] == {"saveDisabled": True, "clearDisabled": True}
+    assert result["afterFlight"] == {
+        "setCalls": 1,
+        "removeCalls": 0,
+        "saveDisabled": False,
+        "clearDisabled": False,
+    }
+
+    assert result["storageSetFail"] == {
+        "events": ["storage.set"],
+        "msg": "Quota exceeded",
+        "tone": "error",
+        "tokenInputPreserved": "fixture-kill-token-value",
+        "saveDisabled": False,
+        "clearDisabled": False,
+    }
+    assert result["storageRemoveFail"] == {
+        "events": ["storage.remove"],
+        "msg": "Storage write locked",
+        "tone": "error",
+        "originInputPreserved": "https://eyes.example.test",
+        "grantedPreserved": ["https://eyes.example.test/*"],
+        "saveDisabled": False,
+        "clearDisabled": False,
+    }
+
+
+def test_popup_save_releases_form_lock_and_restores_focus_before_live_probe() -> None:
+    result = _run_node_json(
+        _POPUP_HARNESS_JS
+        + """
+        (async () => {
+          const liveCallbacks = [];
+          const h = createPopupHarness({
+            onSendMessage(payload, cb, { shared }) {
+              if (payload.type === shared.MSG.CHECK_DAEMON_STATUS) {
+                liveCallbacks.push(cb);
+                return true;
+              }
+              return false;
+            },
+          });
+          await h.flush();
+
+          h.elements["origin-input"].value = "https://eyes.example.test";
+          h.elements["token-input"].value = "fixture-kill-token-value";
+          const savePromise = h.elements["config-form"].dispatchNoWait("submit", {
+            preventDefault() {},
+          });
+          await h.flush();
+
+          const duringLiveProbe = {
+            pendingLiveChecks: liveCallbacks.length,
+            settingsHidden: h.elements["settings-panel"].hidden,
+            ariaExpanded: h.elements["settings-toggle"].getAttribute("aria-expanded"),
+            focusCalls: h.elements["settings-toggle"].focusCalls,
+            saveDisabled: h.elements["save-btn"].disabled,
+            clearDisabled: h.elements["clear-btn"].disabled,
+            chipLabel: h.elements["status-chip-label"].textContent,
+            chipState: h.elements["status-chip"].getAttribute("data-state"),
+          };
+
+          liveCallbacks[0]({ ok: true, active: true, repos: ["apex-eyes"], status: 200 });
+          await savePromise;
+          await h.flush();
+
+          const afterLiveProbe = {
+            settingsHidden: h.elements["settings-panel"].hidden,
+            focusCalls: h.elements["settings-toggle"].focusCalls,
+            saveDisabled: h.elements["save-btn"].disabled,
+            clearDisabled: h.elements["clear-btn"].disabled,
+            chipLabel: h.elements["status-chip-label"].textContent,
+            chipState: h.elements["status-chip"].getAttribute("data-state"),
+            repos: h.elements["repos-list"].children.map((c) => c.textContent),
+          };
+
+          process.stdout.write(JSON.stringify({ duringLiveProbe, afterLiveProbe }));
+        })();
+        """
+    )
+
+    assert result["duringLiveProbe"] == {
+        "pendingLiveChecks": 1,
+        "settingsHidden": True,
+        "ariaExpanded": "false",
+        "focusCalls": 1,
+        "saveDisabled": False,
+        "clearDisabled": False,
+        "chipLabel": "Checking…",
+        "chipState": "checking",
+    }
+    assert result["afterLiveProbe"] == {
+        "settingsHidden": True,
+        "focusCalls": 1,
+        "saveDisabled": False,
+        "clearDisabled": False,
+        "chipLabel": "ON",
+        "chipState": "on",
+        "repos": ["apex-eyes"],
+    }
+
+
+def test_popup_revoke_host_permissions_skips_remove_when_getall_enumerates_empty() -> None:
+    result = _run_node_json(
+        _POPUP_HARNESS_JS
+        + """
+        (async () => {
+          const ungrantedInitial = {
+            apexEyesOrigin: "https://ungranted-old.example.test",
+            apexEyesKillToken: "fixture-kill-token-value",
+            apexEyesPermissionOrigin: "https://ungranted-old.example.test/*",
+          };
+
+          // 1. Save switching origins when getAll() returns { origins: [] } (new origin denied):
+          //    must not invoke permissions.remove for the previously stored ungranted origin,
+          //    must keep Settings open, and must not focus settings-toggle.
+          const hSaveSwitchEmpty = createPopupHarness({
+            initialStorage: ungrantedInitial,
+            initialPermissions: [],
+            onPermRequest: async () => false,
+            onPermGetAll: async () => ({ origins: [] }),
+          });
+          await hSaveSwitchEmpty.flush();
+          hSaveSwitchEmpty.elements["origin-input"].value = "https://new.example.test";
+          await hSaveSwitchEmpty.elements["config-form"].dispatch("submit", {
+            preventDefault() {},
+          });
+          await hSaveSwitchEmpty.flush();
+
+          // 2. Save switching origins when new origin is granted and getAll() enumerates only it:
+          //    must not invoke permissions.remove for the previously stored ungranted origin.
+          const hSaveSwitchGranted = createPopupHarness({
+            initialStorage: ungrantedInitial,
+            initialPermissions: [],
+            liveResponse: { ok: true, active: true, repos: ["apex-eyes"], status: 200 },
+          });
+          await hSaveSwitchGranted.flush();
+          hSaveSwitchGranted.elements["origin-input"].value = "https://new.example.test";
+          await hSaveSwitchGranted.elements["config-form"].dispatch("submit", {
+            preventDefault() {},
+          });
+          await hSaveSwitchGranted.flush();
+
+          // 3. Clear when storage held an ungranted origin and getAll() returns { origins: [] }:
+          //    must not invoke permissions.remove.
+          const hClearEmpty = createPopupHarness({
+            initialStorage: ungrantedInitial,
+            initialPermissions: [],
+            onPermGetAll: async () => ({ origins: [] }),
+          });
+          await hClearEmpty.flush();
+          await hClearEmpty.elements["clear-btn"].dispatch("click");
+          await hClearEmpty.flush();
+
+          // 4. Fallback still applies if chrome.permissions.getAll() throws.
+          const hClearFallback = createPopupHarness({
+            initialStorage: ungrantedInitial,
+            initialPermissions: [],
+            onPermGetAll: async () => {
+              throw new Error("getAll unavailable");
+            },
+          });
+          await hClearFallback.flush();
+          await hClearFallback.elements["clear-btn"].dispatch("click");
+          await hClearFallback.flush();
+
+          process.stdout.write(JSON.stringify({
+            saveSwitchEmpty: {
+              removedCalls: hSaveSwitchEmpty.removedPermissionCalls,
+              settingsHidden: hSaveSwitchEmpty.elements["settings-panel"].hidden,
+              focusCalls: hSaveSwitchEmpty.elements["settings-toggle"].focusCalls,
+            },
+            saveSwitchGranted: {
+              removedCalls: hSaveSwitchGranted.removedPermissionCalls,
+              granted: Array.from(hSaveSwitchGranted.grantedPerms),
+            },
+            clearEmpty: {
+              removedCalls: hClearEmpty.removedPermissionCalls,
+              storageKeys: Object.keys(hClearEmpty.storageData),
+            },
+            clearFallback: {
+              removedCalls: hClearFallback.removedPermissionCalls,
+            },
+          }));
+        })();
+        """
+    )
+
+    assert result["saveSwitchEmpty"] == {
+        "removedCalls": [],
+        "settingsHidden": False,
+        "focusCalls": 0,
+    }
+    assert result["saveSwitchGranted"] == {
+        "removedCalls": [],
+        "granted": ["https://new.example.test/*"],
+    }
+    assert result["clearEmpty"] == {
+        "removedCalls": [],
+        "storageKeys": [],
+    }
+    assert result["clearFallback"] == {
+        "removedCalls": [["https://ungranted-old.example.test/*"]],
     }

@@ -12,6 +12,7 @@
   const originInput = document.getElementById("origin-input");
   const tokenInput = document.getElementById("token-input");
   const tokenHint = document.getElementById("token-hint");
+  const saveBtn = document.getElementById("save-btn");
   const clearBtn = document.getElementById("clear-btn");
   const refreshBtn = document.getElementById("refresh-btn");
   const statusChip = document.getElementById("status-chip");
@@ -25,14 +26,81 @@
   let hasStoredToken = false;
   let storedPermissionPattern = null;
   let isReadyForLiveCheck = false;
-  let liveCheckInFlight = false;
+  let statusRequestSeq = 0;
+  let liveStatusErrorShown = false;
+  let configMutationInFlight = false;
 
   function setMessage(text, tone) {
+    liveStatusErrorShown = false;
     statusMessage.textContent = text;
     if (tone) {
       statusMessage.setAttribute("data-tone", tone);
     } else {
       statusMessage.removeAttribute("data-tone");
+    }
+  }
+
+  function setConfigMutationBusy(busy) {
+    configMutationInFlight = Boolean(busy);
+    if (saveBtn) {
+      saveBtn.disabled = configMutationInFlight;
+    }
+    if (clearBtn) {
+      clearBtn.disabled = configMutationInFlight;
+    }
+  }
+
+  async function revokeHostPermissions({ keepPattern = null, fallbackPatterns = [] } = {}) {
+    if (!chrome.permissions || typeof chrome.permissions.remove !== "function") {
+      return;
+    }
+    const candidates = new Set();
+    let enumerated = false;
+    if (typeof chrome.permissions.getAll === "function") {
+      try {
+        const current = await chrome.permissions.getAll();
+        if (current && Array.isArray(current.origins)) {
+          enumerated = true;
+          for (let i = 0; i < current.origins.length; i += 1) {
+            const origin = current.origins[i];
+            if (typeof origin === "string" && origin.length > 0) {
+              candidates.add(origin);
+            }
+          }
+        }
+      } catch (_err) {
+        // Fall back to explicitly known patterns if getAll() fails.
+      }
+    }
+
+    if (!enumerated && Array.isArray(fallbackPatterns)) {
+      for (let i = 0; i < fallbackPatterns.length; i += 1) {
+        const pattern = fallbackPatterns[i];
+        if (typeof pattern === "string" && pattern.length > 0) {
+          candidates.add(pattern);
+        }
+      }
+    }
+
+    if (typeof keepPattern === "string" && keepPattern.length > 0) {
+      candidates.delete(keepPattern);
+    }
+
+    const toRemove = Array.from(candidates);
+    if (toRemove.length === 0) {
+      return;
+    }
+
+    try {
+      await chrome.permissions.remove({ origins: toRemove });
+    } catch (_err) {
+      for (let i = 0; i < toRemove.length; i += 1) {
+        try {
+          await chrome.permissions.remove({ origins: [toRemove[i]] });
+        } catch (_singleErr) {
+          // Ignore individual origins that were already revoked or non-removable.
+        }
+      }
     }
   }
 
@@ -116,24 +184,47 @@
       }
     },
     onGlobalStopped() {
+      statusRequestSeq += 1;
+      refreshBtn.disabled = !isReadyForLiveCheck;
       setStatusChip("OFF", "off");
       renderRepos([], "Daemon stopped.");
     },
   });
 
   async function refreshLiveStatus() {
-    if (!isReadyForLiveCheck || liveCheckInFlight) {
+    if (!isReadyForLiveCheck) {
       return;
     }
-    liveCheckInFlight = true;
+    const reqSeq = ++statusRequestSeq;
     refreshBtn.disabled = true;
     setStatusChip("Checking…", "checking");
 
-    const live = await sendMessage({ type: shared.MSG.CHECK_DAEMON_STATUS });
-    liveCheckInFlight = false;
-    refreshBtn.disabled = !isReadyForLiveCheck;
+    let live;
+    try {
+      live = await sendMessage({ type: shared.MSG.CHECK_DAEMON_STATUS });
+    } catch (_err) {
+      if (reqSeq !== statusRequestSeq) {
+        return;
+      }
+      live = {
+        ok: false,
+        code: shared.KILL_ERROR_CODES.NETWORK_ERROR,
+        error: "Could not communicate with extension service worker.",
+      };
+    } finally {
+      if (reqSeq === statusRequestSeq) {
+        refreshBtn.disabled = !isReadyForLiveCheck;
+      }
+    }
+
+    if (reqSeq !== statusRequestSeq) {
+      return;
+    }
 
     if (live && live.ok === true) {
+      if (liveStatusErrorShown) {
+        setMessage("", "");
+      }
       if (live.active === true) {
         setStatusChip("ON", "on");
         renderRepos(live.repos, "No repositories mounted.");
@@ -155,14 +246,20 @@
       renderRepos([], "Kill token rejected (401/403). Update token in Settings.");
       if (live && live.error) {
         setMessage(live.error, "error");
+        liveStatusErrorShown = true;
+      } else if (liveStatusErrorShown) {
+        setMessage("", "");
       }
       return;
     }
 
+    if (liveStatusErrorShown) {
+      setMessage("", "");
+    }
+
     if (
       code === shared.KILL_ERROR_CODES.NETWORK_ERROR ||
-      (code === shared.KILL_ERROR_CODES.HTTP_ERROR &&
-        (status === 502 || status === 503 || status === 504))
+      (code === shared.KILL_ERROR_CODES.HTTP_ERROR && (status === 502 || status === 504))
     ) {
       setStatusChip("OFF", "off");
       renderRepos([], "Daemon unreachable or Funnel is off.");
@@ -191,11 +288,27 @@
     renderRepos([], (live && live.error) || "Unable to query daemon status.");
   }
 
-  async function refreshStatus({ preserveSettingsState = false } = {}) {
-    const status = await sendMessage({ type: shared.MSG.GET_STATUS });
+  async function refreshStatus({ preserveSettingsState = false, focusToggleOnCollapse = false } = {}) {
+    const reqSeq = ++statusRequestSeq;
+    let status;
+    try {
+      status = await sendMessage({ type: shared.MSG.GET_STATUS });
+    } catch (_err) {
+      if (reqSeq !== statusRequestSeq) {
+        return;
+      }
+      status = { ok: false, error: "Service worker unavailable." };
+    }
+    if (reqSeq !== statusRequestSeq) {
+      return;
+    }
+
     if (!status || !status.ok) {
       isReadyForLiveCheck = false;
       refreshBtn.disabled = true;
+      if (liveStatusErrorShown) {
+        setMessage("", "");
+      }
       setStatusChip("Error", "error");
       originCaption.textContent = "Unable to load local configuration";
       renderRepos([], (status && status.error) || "Service worker unavailable.");
@@ -222,18 +335,28 @@
       isReadyForLiveCheck = true;
       refreshBtn.disabled = false;
       if (!preserveSettingsState) {
+        const wasOpen = !settingsPanel.hidden;
         setSettingsExpanded(false);
+        if (wasOpen && focusToggleOnCollapse && typeof settingsToggle.focus === "function") {
+          settingsToggle.focus();
+        }
       }
       await refreshLiveStatus();
     } else if (status.configured && !status.hasPermission) {
       isReadyForLiveCheck = false;
       refreshBtn.disabled = true;
+      if (liveStatusErrorShown) {
+        setMessage("", "");
+      }
       setStatusChip("Grant host", "setup");
       setSettingsExpanded(true);
       renderRepos([], "Credentials saved. Click Save to grant host permission.");
     } else {
       isReadyForLiveCheck = false;
       refreshBtn.disabled = true;
+      if (liveStatusErrorShown) {
+        setMessage("", "");
+      }
       setStatusChip("Not configured", "setup");
       setSettingsExpanded(true);
       renderRepos([], "Configure origin and kill token to check live status.");
@@ -250,6 +373,9 @@
 
   formEl.addEventListener("submit", async (event) => {
     event.preventDefault();
+    if (configMutationInFlight) {
+      return;
+    }
 
     const originCheck = shared.validateOrigin(originInput.value);
     if (!originCheck.ok) {
@@ -280,91 +406,129 @@
       toStore[shared.STORAGE_KEYS.KILL_TOKEN] = tokenToSave;
     }
 
-    // Persist credentials strictly BEFORE chrome.permissions.request(...) so Brave
-    // closing the popup on the native host-permission dialog never discards inputs.
-    await chrome.storage.local.set(toStore);
-    hasStoredToken = true;
-    storedPermissionPattern = originCheck.permissionPattern;
-    tokenInput.value = "";
-    originCaption.textContent = originCheck.origin;
-    tokenHint.textContent = "Kill token saved. Leave blank to keep existing token.";
-
-    let granted = false;
+    let shouldRefresh = false;
+    setConfigMutationBusy(true);
     try {
-      granted = Boolean(
-        await chrome.permissions.request({
-          origins: [originCheck.permissionPattern],
-        })
-      );
-    } catch (_err) {
-      granted = false;
-    }
-
-    if (!granted) {
-      isReadyForLiveCheck = false;
-      refreshBtn.disabled = true;
-      setStatusChip("Grant host", "setup");
-      setSettingsExpanded(true);
-      renderRepos([], "Credentials saved. Click Save again to grant host permission.");
-      setMessage(
-        `Saved credentials, but host permission was denied for ${originCheck.permissionPattern}.`,
-        "error"
-      );
-      return;
-    }
-
-    if (previousPattern && previousPattern !== originCheck.permissionPattern) {
+      // Persist credentials strictly BEFORE chrome.permissions.request(...) so Brave
+      // closing the popup on the native host-permission dialog never discards inputs.
       try {
-        await chrome.permissions.remove({ origins: [previousPattern] });
-      } catch (_err) {
-        // Ignore if the previous origin permission was already revoked.
+        await chrome.storage.local.set(toStore);
+      } catch (err) {
+        const detail =
+          err && typeof err.message === "string" && err.message.trim().length > 0
+            ? err.message.trim()
+            : "Failed to save configuration to chrome.storage.local.";
+        setMessage(detail, "error");
+        return;
       }
+
+      statusRequestSeq += 1;
+      hasStoredToken = true;
+      storedPermissionPattern = originCheck.permissionPattern;
+      tokenInput.value = "";
+      originCaption.textContent = originCheck.origin;
+      tokenHint.textContent = "Kill token saved. Leave blank to keep existing token.";
+      killController.resetToIdle();
+
+      let granted = false;
+      try {
+        granted = Boolean(
+          await chrome.permissions.request({
+            origins: [originCheck.permissionPattern],
+          })
+        );
+      } catch (_err) {
+        granted = false;
+      }
+
+      await revokeHostPermissions({
+        keepPattern: originCheck.permissionPattern,
+        fallbackPatterns: previousPattern ? [previousPattern] : [],
+      });
+
+      if (!granted) {
+        setMessage(
+          `Saved credentials, but host permission was denied for ${originCheck.permissionPattern}.`,
+          "error"
+        );
+      } else {
+        setMessage("Saved origin, kill token, and host permission.", "ok");
+      }
+      shouldRefresh = true;
+    } finally {
+      setConfigMutationBusy(false);
     }
 
-    setMessage("Saved origin, kill token, and host permission.", "ok");
-    await refreshStatus();
+    if (shouldRefresh) {
+      await refreshStatus({ focusToggleOnCollapse: true });
+    }
   });
 
   clearBtn.addEventListener("click", async () => {
-    const existing = await chrome.storage.local.get([
-      shared.STORAGE_KEYS.ORIGIN,
-      shared.STORAGE_KEYS.PERMISSION_ORIGIN,
-    ]);
-    const patterns = new Set();
-    if (storedPermissionPattern) {
-      patterns.add(storedPermissionPattern);
-    }
-    if (existing && typeof existing[shared.STORAGE_KEYS.PERMISSION_ORIGIN] === "string") {
-      patterns.add(existing[shared.STORAGE_KEYS.PERMISSION_ORIGIN]);
-    }
-    if (existing && typeof existing[shared.STORAGE_KEYS.ORIGIN] === "string") {
-      const parsed = shared.validateOrigin(existing[shared.STORAGE_KEYS.ORIGIN]);
-      if (parsed.ok) {
-        patterns.add(parsed.permissionPattern);
-      }
+    if (configMutationInFlight) {
+      return;
     }
 
-    await chrome.storage.local.remove([
-      shared.STORAGE_KEYS.ORIGIN,
-      shared.STORAGE_KEYS.KILL_TOKEN,
-      shared.STORAGE_KEYS.PERMISSION_ORIGIN,
-    ]);
-
-    for (const pattern of patterns) {
+    setConfigMutationBusy(true);
+    try {
+      let existing = null;
       try {
-        await chrome.permissions.remove({ origins: [pattern] });
+        existing = await chrome.storage.local.get([
+          shared.STORAGE_KEYS.ORIGIN,
+          shared.STORAGE_KEYS.PERMISSION_ORIGIN,
+        ]);
       } catch (_err) {
-        // Ignore if already revoked.
+        existing = null;
       }
-    }
 
-    originInput.value = "";
-    tokenInput.value = "";
-    hasStoredToken = false;
-    storedPermissionPattern = null;
-    killController.resetToIdle();
-    await refreshStatus();
-    setMessage("Cleared stored origin, kill token, and host permission.", "ok");
+      const fallbackPatterns = [];
+      if (storedPermissionPattern) {
+        fallbackPatterns.push(storedPermissionPattern);
+      }
+      if (existing && typeof existing[shared.STORAGE_KEYS.PERMISSION_ORIGIN] === "string") {
+        fallbackPatterns.push(existing[shared.STORAGE_KEYS.PERMISSION_ORIGIN]);
+      }
+      if (existing && typeof existing[shared.STORAGE_KEYS.ORIGIN] === "string") {
+        const parsed = shared.validateOrigin(existing[shared.STORAGE_KEYS.ORIGIN]);
+        if (parsed.ok) {
+          fallbackPatterns.push(parsed.permissionPattern);
+        }
+      }
+
+      try {
+        await chrome.storage.local.remove([
+          shared.STORAGE_KEYS.ORIGIN,
+          shared.STORAGE_KEYS.KILL_TOKEN,
+          shared.STORAGE_KEYS.PERMISSION_ORIGIN,
+        ]);
+      } catch (err) {
+        const detail =
+          err && typeof err.message === "string" && err.message.trim().length > 0
+            ? err.message.trim()
+            : "Failed to clear stored configuration.";
+        setMessage(detail, "error");
+        return;
+      }
+
+      statusRequestSeq += 1;
+      originInput.value = "";
+      tokenInput.value = "";
+      hasStoredToken = false;
+      storedPermissionPattern = null;
+      isReadyForLiveCheck = false;
+      refreshBtn.disabled = true;
+      killController.resetToIdle();
+
+      await revokeHostPermissions({
+        keepPattern: null,
+        fallbackPatterns,
+      });
+
+      await refreshStatus();
+      setMessage("Cleared stored origin, kill token, and host permission.", "ok");
+    } finally {
+      setConfigMutationBusy(false);
+    }
   });
 
   killBtn.addEventListener("click", () => {
@@ -373,6 +537,9 @@
 
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && killController.getState().status === "confirming") {
+      if (typeof event.preventDefault === "function") {
+        event.preventDefault();
+      }
       killController.cancel();
       setMessage("Kill switch confirmation cancelled.", "");
     }
