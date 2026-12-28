@@ -1,17 +1,16 @@
 # SESSION — apex-eyes
 
-Status: Last completed UNIT-4 (Remediated all Attempt 1 review findings for UNIT-4 (browser-badge MV3 extension) and expanded offline regression tests: (1) fixed MV3 MessageSender validation in browser-badge/service_worker.js so content scripts without sender.tab.url and options_ui pages with sender.tab populated are properly authorized/scoped; (2) fixed browser-badge/adapters.js pairActionButtons to skip companions already contained in an existing row and prune nested descendant rows so multi-companion tooltip-wrapped adapters like chatgpt produce one row per turn; (3) factored browser-badge/content.js scanning into createPageBadgeController with clean pill reconciliation across live-stamp arrivals, multi-turn threadStore fallback (preserving active 3s confirmations on latestRow), stale non-fallback pill cleanup, and deduplicated threadStore writes; (4) cleared stale confirmation text in browser-badge/popup.js when the 3-second confirmation timer expires; and (5) added regression tests for all four areas in tests/test_browser_badge.py. Verified with bash scripts/check.sh (ruff check, ruff format --check, mypy, 55/55 pytest, and sensitive-data leak scan all passed).)
-
 ## Status
-- Current phase: `UNIT-1` completed (`review ACCEPT (round 2)`): Python `>= 3.13` package scaffold, `scripts/check.sh`, SQLite static OAuth 2.1 + PKCE `S256`, hardened loopback ASGI middleware, `POST /shutdown`, and `mcp 2.4.1` Streamable HTTP `/mcp` stub are live and verified.
-- Next action: Propose and run `UNIT-2` (5 read-only MCP tools, secret blocking/redaction, concurrency-safe git/file reads, & adversarial tests).
+- Current phase: `UNIT-1` through `UNIT-4` completed; live Milestone Gate on `apex-mini` & `apex-air` verified core daemon, Funnel, Gemini static OAuth 2.1 + PKCE, live read-only tools + secret blocking, and Brave two-click kill switch, and recorded **Pivot** to tighten reliability, UX, setup docs, and security audit coverage.
+- Next action: Propose and run `UNIT-5` (daemon `/status`, 1-command setup CLI, `install.sh` fix, & `SPEC.md` update).
 
 ## Next
-1. `Milestone Gate: End-to-end live verification on apex-mini & apex-air` (Go / Pivot / Stop)
+1. `UNIT-5: Daemon /status endpoint, 1-command setup CLI, & install.sh fix`
+2. `UNIT-6: Toolbar-first Brave widget redesign & airtight setup/runbook docs`
+3. `Milestone Gate: Live re-verification & full security audit (goaudit)` (Go / Pivot / Stop)
 
 ## Carry-Forward
-- `UNIT-3`: keep all `/usr/local/sbin/apex-eyes` CLI subcommands (`client`, `pair`, `kill-token`, `on`/`drop`/`off`/`status`) over `OAuthStore`; tolerate already-removed `:443` handler in `apex-eyes-funnel.service` `ExecStopPost` (`aa/DECISIONS.md` #7).
-- `UNIT-4` & Milestone Gate: anchor Gemini badge to shared parent row of `button[data-testid="response-copy-button"]` / `response-regenerate-button` (`aa/DECISIONS.md` #9); verify live Brave OAuth redirect, `>1h` non-rotating refresh tokens, and 5s idempotent auth-code retries at Milestone Gate.
-- oauth.py MultiPartException -> 400 handling and extra env/header assertions from UNIT-1 review remain deferred to UNIT-3.
-- Update protected AGENTS.md ('Release / install steps') once UNIT-4 (browser-badge/) completes so both apex-mini deploy/CLI steps and apex-air unpacked extension install steps are documented together.
-- Update protected AGENTS.md ('Release / install steps') once UNIT-4 is accepted so both apex-mini deploy/CLI steps and apex-air unpacked extension install steps are documented together.
+- `UNIT-5`: fix `deploy/install.sh` runtime bash syntax error (`<<'PY' || true` inside `$(...)`) and add execution test of the Tailscale auto-detect branch; keep `GET /status` strictly authenticated with `kill-only` tokens (rejecting MCP access tokens, returning only active/mounted-repo metadata, zero file contents); update `SPEC.md` for `DEC-011` and `DEC-012`.
+- `UNIT-6`: persist `origin` + `kill_token` to `chrome.storage.local` before `chrome.permissions.request` in `browser-badge/popup.js` so Brave's permission dialog closing the popup never discards inputs; remove third-party chat `content_scripts` injection (`DEC-011`) and show on-demand live ON/OFF + mounted repos + `Kill Switch` -> `Confirm Kill?` with collapsed settings once configured.
+- `UNIT-6` docs: rewrite `README.md` and populate `AGENTS.md` `Release / install steps` with one-time `ufw` + Tailscale ACL `:443` prerequisites, absolute-path `sudo /home/apexdev/dev/apex-eyes/deploy/install.sh --uv-bin ...`, `APEX_EYES_DB_PATH` on the local dev-run command, `apex-air` `zsh` shortcuts, and Google-account migration steps (`client revoke` + re-pair).
+- Post-`UNIT-6` security gate: run a full whole-repo security and hardening audit (`goaudit` in a fresh thread) alongside live re-verification before treating V1 as production-ready.
