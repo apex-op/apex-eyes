@@ -16,9 +16,12 @@ DEFAULT_MAX_BODY_BYTES = 65_536  # 64 KiB cap on incoming HTTP payloads
 DEFAULT_MAX_CONCURRENT_REQUESTS = 32  # Bounded in-flight concurrency guard
 
 
-def _validate_public_origin(origin: str) -> str:
+def validate_public_origin(origin: str) -> str:
+    """Validate an authoritative http/https origin with no trailing slash, credentials, or path."""
     if not origin or origin.endswith("/"):
         raise ValueError("public_origin must be a valid origin without a trailing slash")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in origin):
+        raise ValueError("public_origin must not contain whitespace or control characters")
     parsed = urlsplit(origin)
     if parsed.scheme not in {"http", "https"}:
         raise ValueError("public_origin scheme must be 'http' or 'https'")
@@ -26,6 +29,8 @@ def _validate_public_origin(origin: str) -> str:
         raise ValueError("public_origin must include a host")
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("public_origin must not include credentials")
+    if parsed.port is not None and not (1 <= parsed.port <= 65535):
+        raise ValueError("public_origin port must be between 1 and 65535")
     if parsed.path or parsed.query or parsed.fragment:
         raise ValueError("public_origin must not include a path, query, or fragment")
     return origin
@@ -98,7 +103,7 @@ class Settings:
             )
         if not (1 <= self.port <= 65535):
             raise ValueError(f"port must be between 1 and 65535, got {self.port}")
-        _validate_public_origin(self.public_origin)
+        validate_public_origin(self.public_origin)
 
         if self.max_body_bytes <= 0:
             raise ValueError("max_body_bytes must be positive")

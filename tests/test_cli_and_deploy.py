@@ -841,3 +841,264 @@ def test_deploy_scripts_syntax_permissions_and_invariants() -> None:
     )
     for forbidden in ("python", "nc ", "socat", "listen", "0.0.0.0"):  # noqa: S104
         assert forbidden not in zsh_code_lines
+
+
+def test_install_sh_tailscale_dns_auto_detect(tmp_path: Path) -> None:
+    install_sh = REPO_ROOT / "deploy/install.sh"
+
+    def run_detect(fake_tailscale_body: str | None) -> subprocess.CompletedProcess[str]:
+        bin_dir = tmp_path / "fake-bin"
+        if bin_dir.exists():
+            shutil.rmtree(bin_dir)
+        bin_dir.mkdir()
+        if fake_tailscale_body is not None:
+            ts_bin = bin_dir / "tailscale"
+            ts_bin.write_text(f"#!/usr/bin/env bash\n{fake_tailscale_body}\n", encoding="utf-8")
+            ts_bin.chmod(0o755)
+            path_env = f"{bin_dir}:/usr/bin:/bin"
+        else:
+            # Restrict PATH so `command -v tailscale` cannot find any real host binary.
+            path_env = str(bin_dir)
+
+        return subprocess.run(  # noqa: S603
+            [
+                "/usr/bin/bash",
+                "-c",
+                f'source "{install_sh}" && detect_tailscale_dns',
+            ],
+            env={"PATH": path_env},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # 1. Valid JSON with trailing dot -> stripped hostname (placeholder-safe, no .ts.net).
+    ok = run_detect('printf \'%s\' \'{"Self":{"DNSName":"apex-mini.example.internal."}}\'')
+    assert ok.returncode == 0, ok.stderr
+    assert ok.stdout.strip() == "apex-mini.example.internal"
+
+    # 2. Valid JSON with surrounding whitespace and trailing dot.
+    ws_ok = run_detect('printf \'%s\' \'{"Self":{"DNSName":"  apex-mini.example.internal.  "}}\'')
+    assert ws_ok.returncode == 0, ws_ok.stderr
+    assert ws_ok.stdout.strip() == "apex-mini.example.internal"
+
+    # 3. Failing tailscale exit code (both silent and with stdout) -> empty output, exit 0.
+    for body in (
+        "exit 1",
+        'printf \'%s\' \'{"Self":{"DNSName":"apex-mini.example.internal."}}\'; exit 1',
+    ):
+        fail_res = run_detect(body)
+        assert fail_res.returncode == 0, fail_res.stderr
+        assert fail_res.stdout == ""
+
+    # 4. Malformed JSON, unexpected types, Self: null, whitespace DNSName, dots-only -> empty.
+    for bad_payload in (
+        "not-json",
+        "[]",
+        '{"Self":null}',
+        '{"Self":"not-a-dict"}',
+        '{"Self":{"DNSName":123}}',
+        '{"Self":{"DNSName":"apex mini.example.internal."}}',
+        '{"Self":{"DNSName":"..."}}',
+    ):
+        bad_res = run_detect(f"printf '%s' '{bad_payload}'")
+        assert bad_res.returncode == 0, bad_res.stderr
+        assert bad_res.stdout == ""
+
+    # 5. Missing tailscale binary -> empty output, exit 0.
+    missing = run_detect(None)
+    assert missing.returncode == 0, missing.stderr
+    assert missing.stdout == ""
+
+
+def test_cli_setup_client_and_widget_helpers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("APEX_EYES_PUBLIC_ORIGIN", raising=False)
+    monkeypatch.delenv("APEX_EYES_ENV_FILE", raising=False)
+
+    db_path = tmp_path / "oauth.sqlite3"
+    missing_env = tmp_path / "missing.env"
+    env_file = tmp_path / "apex-eyes.env"
+    clock = FakeClock()
+
+    def invoke(*argv: str, env_path: Path = env_file) -> tuple[int, str, str]:
+        out = io.StringIO()
+        err = io.StringIO()
+        rc = run_cli(
+            [
+                "--db-path",
+                str(db_path),
+                "--env-file",
+                str(env_path),
+                "--service-user",
+                "",
+                *argv,
+            ],
+            stdout=out,
+            stderr=err,
+            clock=clock,
+        )
+        return rc, out.getvalue(), err.getvalue()
+
+    # 1. Fast failures before opening SQLite (DB file must not be created).
+    rc, _, err = invoke(
+        "setup",
+        "client",
+        "Gemini",
+        "--redirect-uri",
+        "https://client.example/cb",
+        env_path=missing_env,
+    )
+    assert rc == 1
+    assert "not configured" in err
+    assert not db_path.exists()
+
+    env_file.write_text(
+        "# comment\nAPEX_EYES_PUBLIC_ORIGIN=https://<APEX_MINI_TS_FQDN>\n",
+        encoding="utf-8",
+    )
+    rc, _, err = invoke("setup", "widget")
+    assert rc == 1
+    assert "placeholder" in err
+    assert not db_path.exists()
+
+    for bad_origin in (
+        "https://apex-eyes.example/",
+        "https://apex-eyes.example/mcp",
+        "ftp://apex-eyes.example",
+        "https://apex-eyes.example bad",
+        "",
+    ):
+        rc, _, err = invoke("setup", "widget", "--public-origin", bad_origin)
+        assert rc == 1
+        assert not db_path.exists()
+
+    # 2. --env-file parsing (quoted value + last assignment wins) for setup client text mode.
+    env_file.write_text(
+        "# daemon env\n"
+        "APEX_EYES_PUBLIC_ORIGIN='https://first.example'\n"
+        'APEX_EYES_PUBLIC_ORIGIN="https://from-file.example"\n',
+        encoding="utf-8",
+    )
+    rc, out, err = invoke(
+        "setup",
+        "client",
+        "Gemini",
+        "--redirect-uri",
+        "https://client.example/cb1",
+        "--redirect-uri",
+        "https://client.example/cb2",
+        "--ttl",
+        "180",
+    )
+    assert rc == 0, err
+    assert "MCP Server URL: https://from-file.example/mcp" in out
+    assert "Client ID:" in out
+    assert "Client Secret:" in out
+    assert "Pairing Code:" in out
+    assert "(valid for 180s)" in out
+    assert "https://client.example/cb1, https://client.example/cb2" in out
+    assert "secret_hash" not in out
+    assert "scrypt$" not in out
+
+    # 3. APEX_EYES_PUBLIC_ORIGIN env var overrides --env-file; --json mode verified end-to-end.
+    monkeypatch.setenv("APEX_EYES_PUBLIC_ORIGIN", "https://from-env.example")
+    rc, out, err = invoke(
+        "setup",
+        "client",
+        "Claude",
+        "--redirect-uri",
+        "https://claude.example/cb",
+        "--client-id",
+        "custom-claude-id",
+        "--rotate-refresh-tokens",
+        "--ttl",
+        "90",
+        "--json",
+    )
+    assert rc == 0, err
+    client_data = json.loads(out)
+    assert client_data["public_origin"] == "https://from-env.example"
+    assert client_data["mcp_server_url"] == "https://from-env.example/mcp"
+    assert client_data["client_id"] == "custom-claude-id"
+    assert client_data["client_secret"].startswith("ae_sec_")
+    assert client_data["pairing_code"].startswith("ae_pair_")
+    assert client_data["pairing_ttl_seconds"] == 90
+    assert client_data["rotate_refresh_tokens"] is True
+    assert client_data["redirect_uris"] == ["https://claude.example/cb"]
+    assert "secret_hash" not in client_data
+
+    with OAuthStore(db_path, clock=clock) as store:
+        verified_client = store.verify_client_credentials(
+            client_data["client_id"], client_data["client_secret"]
+        )
+        assert verified_client is not None
+        assert store.is_redirect_uri_allowed(client_data["client_id"], "https://claude.example/cb")
+        assert store.consume_pairing_code(client_data["pairing_code"]).status == "ok"
+
+    # 4. --public-origin overrides both env var and --env-file for setup widget (text + json).
+    rc, out, err = invoke(
+        "setup",
+        "widget",
+        "--public-origin",
+        "https://from-flag.example",
+    )
+    assert rc == 0, err
+    assert "Origin:      https://from-flag.example" in out
+    assert "Kill Token:  ae_kill_" in out
+    assert "Hash Prefix:" in out
+    assert "Label:       browser-badge" in out
+    assert "Expires At:  never" in out
+
+    rc, out, err = invoke(
+        "setup",
+        "widget",
+        "--label",
+        "brave-air",
+        "--ttl",
+        "3600",
+        "--public-origin",
+        "http://127.0.0.1:8788",
+        "--json",
+    )
+    assert rc == 0, err
+    widget_data = json.loads(out)
+    assert widget_data["origin"] == "http://127.0.0.1:8788"
+    assert widget_data["status_url"] == "http://127.0.0.1:8788/status"
+    assert widget_data["shutdown_url"] == "http://127.0.0.1:8788/shutdown"
+    assert widget_data["kill_token"].startswith("ae_kill_")
+    assert widget_data["label"] == "brave-air"
+    assert widget_data["token_type"] == "kill"
+    assert widget_data["expires_at"] == clock() + 3600
+
+    with OAuthStore(db_path, clock=clock) as store:
+        verified_kill = store.verify_token(widget_data["kill_token"])
+        assert verified_kill is not None
+        assert verified_kill.token_type is TokenKind.KILL
+        clients_before = len(store.list_clients(include_revoked=True))
+        tokens_before = len(store.list_tokens(include_revoked=True))
+
+    # 5. Invalid --ttl fails fast without mutating existing SQLite rows.
+    for bad_argv in (
+        ("setup", "client", "BadTTL", "--redirect-uri", "https://client.example/cb", "--ttl", "0"),
+        (
+            "setup",
+            "client",
+            "NegTTL",
+            "--redirect-uri",
+            "https://client.example/cb",
+            "--ttl",
+            "-10",
+        ),
+        ("setup", "widget", "--ttl", "0"),
+        ("setup", "widget", "--ttl", "-5"),
+    ):
+        rc, _, err = invoke(*bad_argv)
+        assert rc == 1
+        assert "--ttl" in err
+
+    with OAuthStore(db_path, clock=clock) as store:
+        assert len(store.list_clients(include_revoked=True)) == clients_before
+        assert len(store.list_tokens(include_revoked=True)) == tokens_before

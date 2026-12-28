@@ -13,12 +13,13 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Protocol, TextIO
 
+from apex_eyes.config import validate_public_origin
 from apex_eyes.storage import ClientRecord, OAuthStore, TokenKind, TokenRecord
 from apex_eyes.workspace import WorkspaceError, validate_slug
 
@@ -28,6 +29,7 @@ FUNNEL_UNIT = "apex-eyes-funnel.service"
 DEFAULT_DEV_ROOT = Path("/home/apexdev/dev")
 DEFAULT_DROPIN_PATH = Path("/run/systemd/system/apex-eyes.service.d/mounts.conf")
 DEFAULT_DB_PATH = Path("/var/lib/apex-eyes/oauth.sqlite3")
+DEFAULT_ENV_FILE = Path("/etc/apex-eyes/apex-eyes.env")
 DEFAULT_SERVICE_USER = "apexeyes"
 DEFAULT_SYSTEMCTL_BIN = "/usr/bin/systemctl"
 
@@ -614,6 +616,67 @@ def cmd_status(
     return 0
 
 
+def _read_env_file_value(env_file: Path, key: str) -> str | None:
+    """Read a KEY=VALUE assignment from a systemd/env file (last assignment wins)."""
+    if not env_file.exists():
+        return None
+    try:
+        content = env_file.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise CliError(f"Failed to read {env_file}: {exc.strerror or exc}") from exc
+
+    found: str | None = None
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        if "=" not in line:
+            continue
+        k, raw_val = line.split("=", 1)
+        if k.strip() != key:
+            continue
+        val = raw_val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'}:
+            val = val[1:-1]
+        found = val
+    return found
+
+
+def _resolve_public_origin(
+    explicit_origin: str | None,
+    env_file: Path,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve and validate the daemon public origin with explicit > env > env-file precedence."""
+    source_env = os.environ if env is None else env
+    if explicit_origin is not None:
+        raw_origin = explicit_origin.strip()
+    else:
+        env_origin = source_env.get("APEX_EYES_PUBLIC_ORIGIN", "").strip()
+        if env_origin:
+            raw_origin = env_origin
+        else:
+            raw_origin = (_read_env_file_value(env_file, "APEX_EYES_PUBLIC_ORIGIN") or "").strip()
+
+    if not raw_origin:
+        raise CliError(
+            "Public origin is not configured; pass --public-origin, set "
+            f"APEX_EYES_PUBLIC_ORIGIN, or configure {env_file}"
+        )
+    if "<" in raw_origin or ">" in raw_origin:
+        raise CliError(
+            f"Public origin contains an unconfigured placeholder ({raw_origin!r}); "
+            f"pass --public-origin or update {env_file}"
+        )
+    try:
+        return validate_public_origin(raw_origin)
+    except ValueError as exc:
+        raise CliError(f"Invalid public origin {raw_origin!r}: {exc}") from exc
+
+
 def _open_store_with_privilege_drop(
     db_path: Path,
     service_user: str,
@@ -645,6 +708,12 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=Path(os.environ.get("APEX_EYES_DROPIN_PATH", str(DEFAULT_DROPIN_PATH))),
         help=f"Transient systemd drop-in file path (default: {DEFAULT_DROPIN_PATH})",
+    )
+    parser.add_argument(
+        "--env-file",
+        type=Path,
+        default=Path(os.environ.get("APEX_EYES_ENV_FILE", str(DEFAULT_ENV_FILE))),
+        help=f"Daemon environment file for public origin lookup (default: {DEFAULT_ENV_FILE})",
     )
     parser.add_argument(
         "--service-user",
@@ -773,6 +842,70 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Revoke all active kill tokens",
     )
     p_kill_revoke.add_argument(
+        "--json", action="store_true", dest="as_json", help="Emit JSON output"
+    )
+
+    # 1-command onboarding setup helpers
+    p_setup = subparsers.add_parser(
+        "setup",
+        help="1-command onboarding helpers printing ready-to-paste client or widget setup blocks.",
+    )
+    setup_sub = p_setup.add_subparsers(dest="setup_command", required=True)
+
+    p_setup_client = setup_sub.add_parser(
+        "client",
+        help="Register a static OAuth client and mint a pairing code in one command.",
+    )
+    p_setup_client.add_argument("name", help="Human-readable client label")
+    p_setup_client.add_argument(
+        "--redirect-uri",
+        action="append",
+        required=True,
+        dest="redirect_uris",
+        help="Exact allow-listed OAuth redirect URI (may be passed multiple times)",
+    )
+    p_setup_client.add_argument("--client-id", default=None, help="Optional explicit client_id")
+    p_setup_client.add_argument(
+        "--rotate-refresh-tokens",
+        action="store_true",
+        help="Enable refresh token rotation for this client",
+    )
+    p_setup_client.add_argument(
+        "--ttl",
+        type=int,
+        default=120,
+        help="Pairing code lifetime in seconds (default: 120)",
+    )
+    p_setup_client.add_argument(
+        "--public-origin",
+        default=None,
+        help="Public daemon origin (overrides APEX_EYES_PUBLIC_ORIGIN and --env-file)",
+    )
+    p_setup_client.add_argument(
+        "--json", action="store_true", dest="as_json", help="Emit JSON output"
+    )
+
+    p_setup_widget = setup_sub.add_parser(
+        "widget",
+        help="Mint a dedicated kill-only token and print ready-to-paste Brave widget setup values.",
+    )
+    p_setup_widget.add_argument(
+        "--label",
+        default="browser-badge",
+        help="Kill token label (default: browser-badge)",
+    )
+    p_setup_widget.add_argument(
+        "--ttl",
+        type=int,
+        default=None,
+        help="Optional lifetime in seconds (omit for non-expiring until revoked)",
+    )
+    p_setup_widget.add_argument(
+        "--public-origin",
+        default=None,
+        help="Public daemon origin (overrides APEX_EYES_PUBLIC_ORIGIN and --env-file)",
+    )
+    p_setup_widget.add_argument(
         "--json", action="store_true", dest="as_json", help="Emit JSON output"
     )
 
@@ -941,6 +1074,80 @@ def _handle_kill_token_command(
     raise CliError(f"Unknown kill-token subcommand: {args.kill_command!r}")
 
 
+def _handle_setup_command(
+    args: argparse.Namespace,
+    *,
+    clock: Callable[[], float],
+    out: TextIO,
+) -> int:
+    if args.setup_command == "client":
+        origin = _resolve_public_origin(args.public_origin, args.env_file)
+        if args.ttl <= 0:
+            raise CliError("--ttl must be a positive integer")
+        with _open_store_with_privilege_drop(args.db_path, args.service_user, clock) as store:
+            created = store.create_client(
+                args.name,
+                args.redirect_uris,
+                client_id=args.client_id,
+                rotate_refresh_tokens=args.rotate_refresh_tokens,
+            )
+            pairing_code = store.create_pairing_code(ttl_seconds=args.ttl)
+
+        mcp_server_url = f"{origin}/mcp"
+        payload = {
+            "public_origin": origin,
+            "mcp_server_url": mcp_server_url,
+            **_client_to_dict(created.client),
+            "client_secret": created.client_secret,
+            "pairing_code": pairing_code,
+            "pairing_ttl_seconds": args.ttl,
+        }
+        if args.as_json:
+            out.write(json.dumps(payload, indent=2) + "\n")
+        else:
+            out.write(f"MCP Client Setup ({created.client.name})\n")
+            out.write(f"MCP Server URL: {mcp_server_url}\n")
+            out.write(f"Client ID:      {created.client.client_id}\n")
+            out.write(f"Client Secret:  {created.client_secret}\n")
+            out.write(f"Pairing Code:   {pairing_code} (valid for {args.ttl}s)\n")
+            out.write(f"Redirect URIs:  {', '.join(created.client.redirect_uris)}\n")
+            out.write("Note: store Client Secret now; it will not be shown again.\n")
+        return 0
+
+    if args.setup_command == "widget":
+        origin = _resolve_public_origin(args.public_origin, args.env_file)
+        if args.ttl is not None and args.ttl <= 0:
+            raise CliError("--ttl must be a positive integer")
+        with _open_store_with_privilege_drop(args.db_path, args.service_user, clock) as store:
+            plaintext, record = store.issue_token(
+                token_type=TokenKind.KILL,
+                client_id=None,
+                ttl_seconds=args.ttl,
+                label=args.label,
+            )
+
+        payload = {
+            "origin": origin,
+            "status_url": f"{origin}/status",
+            "shutdown_url": f"{origin}/shutdown",
+            **_token_to_dict(record),
+            "kill_token": plaintext,
+        }
+        if args.as_json:
+            out.write(json.dumps(payload, indent=2) + "\n")
+        else:
+            out.write("Brave Widget Setup\n")
+            out.write(f"Origin:      {origin}\n")
+            out.write(f"Kill Token:  {plaintext}\n")
+            out.write(f"Hash Prefix: {record.token_hash[:12]}\n")
+            out.write(f"Label:       {record.label or '(none)'}\n")
+            out.write(f"Expires At:  {_format_ts(record.expires_at)}\n")
+            out.write("Note: store Kill Token now; it will not be shown again.\n")
+        return 0
+
+    raise CliError(f"Unknown setup subcommand: {args.setup_command!r}")
+
+
 def run_cli(
     argv: Sequence[str] | None = None,
     *,
@@ -998,6 +1205,8 @@ def run_cli(
             return _handle_pair_command(args, clock=clock_fn, out=out)
         if args.command == "kill-token":
             return _handle_kill_token_command(args, clock=clock_fn, out=out)
+        if args.command == "setup":
+            return _handle_setup_command(args, clock=clock_fn, out=out)
         raise CliError(f"Unknown command: {args.command!r}")
     except (CliError, ValueError, sqlite3.Error) as exc:
         err.write(f"apex-eyes: error: {exc}\n")

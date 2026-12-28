@@ -1,4 +1,4 @@
-"""Hardened ASGI application combining static OAuth 2.1, /shutdown, and Streamable HTTP MCP."""
+"""Hardened ASGI application combining static OAuth 2.1, /status, /shutdown, and MCP."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from apex_eyes.config import Settings
 from apex_eyes.mcp_server import build_mcp_http_app, build_mcp_server
 from apex_eyes.oauth import OAuthService, create_oauth_routes
 from apex_eyes.storage import OAuthStore, TokenKind
+from apex_eyes.workspace import list_mounted_repos
 
 _BODY_METHODS: frozenset[str] = frozenset({"POST", "PUT", "PATCH"})
 
@@ -264,6 +265,34 @@ class _AuthenticatedMcpEndpoint:
         await self._mcp_app(scope, receive, send)
 
 
+def _require_kill_token(request: Request, store: OAuthStore) -> JSONResponse | None:
+    """Enforce dedicated kill-only bearer auth, returning an error response on failure."""
+    token = _extract_bearer_token(request.headers.raw)
+    if token is None:
+        return JSONResponse(
+            {"error": "unauthorized", "error_description": "Bearer kill token required"},
+            status_code=401,
+            headers={"Cache-Control": "no-store"},
+        )
+    record = store.verify_token(token)
+    if record is None:
+        return JSONResponse(
+            {"error": "unauthorized", "error_description": "Invalid or revoked token"},
+            status_code=401,
+            headers={"Cache-Control": "no-store"},
+        )
+    if record.token_type is not TokenKind.KILL:
+        return JSONResponse(
+            {
+                "error": "forbidden",
+                "error_description": "Endpoint requires a dedicated kill-only token",
+            },
+            status_code=403,
+            headers={"Cache-Control": "no-store"},
+        )
+    return None
+
+
 def create_app(
     settings: Settings,
     *,
@@ -292,30 +321,21 @@ def create_app(
             headers={"Cache-Control": "no-store"},
         )
 
+    async def status(request: Request) -> JSONResponse:
+        auth_error = _require_kill_token(request, oauth_store)
+        if auth_error is not None:
+            return auth_error
+        repos = [repo.slug for repo in list_mounted_repos(settings)]
+        return JSONResponse(
+            {"active": True, "repos": repos},
+            status_code=200,
+            headers={"Cache-Control": "no-store"},
+        )
+
     async def shutdown(request: Request) -> JSONResponse:
-        token = _extract_bearer_token(request.headers.raw)
-        if token is None:
-            return JSONResponse(
-                {"error": "unauthorized", "error_description": "Bearer kill token required"},
-                status_code=401,
-                headers={"Cache-Control": "no-store"},
-            )
-        record = oauth_store.verify_token(token)
-        if record is None:
-            return JSONResponse(
-                {"error": "unauthorized", "error_description": "Invalid or revoked token"},
-                status_code=401,
-                headers={"Cache-Control": "no-store"},
-            )
-        if record.token_type is not TokenKind.KILL:
-            return JSONResponse(
-                {
-                    "error": "forbidden",
-                    "error_description": "Endpoint requires a dedicated kill-only token",
-                },
-                status_code=403,
-                headers={"Cache-Control": "no-store"},
-            )
+        auth_error = _require_kill_token(request, oauth_store)
+        if auth_error is not None:
+            return auth_error
         background = BackgroundTask(on_shutdown) if on_shutdown is not None else None
         return JSONResponse(
             {"status": "shutting_down"},
@@ -326,6 +346,7 @@ def create_app(
 
     routes: list[Route] = [
         Route("/healthz", endpoint=healthz, methods=["GET"]),
+        Route("/status", endpoint=status, methods=["GET"]),
         Route("/shutdown", endpoint=shutdown, methods=["POST"]),
         Route("/mcp", endpoint=mcp_endpoint, methods=["GET", "POST", "DELETE"]),
         *create_oauth_routes(oauth_service),

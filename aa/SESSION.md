@@ -1,13 +1,14 @@
 # SESSION — apex-eyes
 
+Status: Last completed UNIT-6 (Implemented UNIT-6 across deploy/install.sh, src/apex_eyes/config.py, src/apex_eyes/app.py, src/apex_eyes/cli.py, tests/test_http_mcp_stub.py, and tests/test_cli_and_deploy.py. Fixed deploy/install.sh Tailscale DNSName auto-detection via a sourceable detect_tailscale_dns() helper using python3 -c and guarded main() execution; added strictly read-only kill-only-authenticated GET /status returning minimal {"active": true, "repos": [...]} metadata with Cache-Control: no-store and strict Host validation; added --env-file and 1-command onboarding helpers (`apex-eyes setup client` and `apex-eyes setup widget`) with fail-fast origin/TTL validation before opening SQLite; and added offline pytest coverage. Verified via `bash scripts/check.sh` (ruff check, ruff format --check, mypy, 58/58 pytest, and sensitive-data leak scan all passed).)
+
 ## Status
 - Current phase: `UNIT-5` completed (`review ACCEPT`): `SPEC.md` and `AGENTS.md` are aligned with `DEC-011` and `DEC-012` (toolbar-first Brave widget, `kill-only` `GET /status`, 1-command onboarding helpers, one-time `:443` prerequisites, and verified install/dev runbook).
 - Next action: Run `UNIT-6` and `UNIT-7` (pure code, tests, assets, and `README.md` — zero edits to `SPEC.md` or `AGENTS.md`).
 
 ## Next
-1. `UNIT-6: Daemon /status endpoint, 1-command setup CLI, & install.sh fix`
-2. `UNIT-7: Toolbar-first Brave widget redesign, Apex Slate eye icon, & airtight setup docs`
-3. `Milestone Gate: Live re-verification & full security audit (goaudit)` (Go / Pivot / Stop)
+1. `UNIT-7: Toolbar-first Brave widget redesign, Apex Slate eye icon, & airtight setup docs`
+2. `Milestone Gate: Live re-verification & full security audit (goaudit)` (Go / Pivot / Stop)
 
 ## Carry-Forward
 - `UNIT-6` (code/deploy/tests only — do NOT edit `SPEC.md` or `AGENTS.md`): fix `deploy/install.sh` runtime bash syntax error (`<<'PY' || true` inside `$(...)`) using `python3 -c` and add an execution test of the Tailscale `DNSName` auto-detect branch; implement strictly read-only `GET /status` (`kill-only` auth only, rejecting MCP access tokens, returning only active state + mounted repo slugs, `Cache-Control: no-store`, strict `Host` validation); add 1-command onboarding helper subcommand(s) in `src/apex_eyes/cli.py` printing ready-to-paste setup blocks.

@@ -472,3 +472,179 @@ async def test_token_isolation_shutdown_and_mcp_streamable_http_stub(tmp_path: P
             assert shutdown_called is True
     finally:
         store.close()
+
+
+@pytest.mark.anyio
+async def test_status_endpoint_auth_isolation_minimal_payload_and_host_checks(
+    tmp_path: Path,
+) -> None:
+    now = 1_700_000_000.0
+
+    def clock() -> float:
+        return now
+
+    ws_root = tmp_path / "workspace"
+    ws_root.mkdir()
+    outside = tmp_path / "outside-secret-repo"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("TOP_SECRET_OUTSIDE_CONTENT", encoding="utf-8")
+
+    settings = Settings(
+        db_path=tmp_path / "oauth.sqlite3",
+        public_origin="https://apex-eyes.example",
+        workspace_root=ws_root,
+    )
+    store = OAuthStore(settings.db_path, clock=clock)
+    created = store.create_client("Gemini", ["https://client.example/cb"])
+    access_token, _ = store.issue_token(
+        token_type="access",
+        client_id=created.client.client_id,
+        ttl_seconds=3600,
+    )
+    refresh_token, _ = store.issue_token(
+        token_type="refresh",
+        client_id=created.client.client_id,
+        ttl_seconds=3600,
+    )
+    kill_token, kill_rec = store.issue_token(
+        token_type="kill",
+        label="browser-badge",
+        ttl_seconds=60,
+    )
+    revoked_kill_token, revoked_kill_rec = store.issue_token(
+        token_type="kill",
+        label="revoked-badge",
+    )
+    store.revoke_token_by_prefix(revoked_kill_rec.token_hash[:12], token_type="kill")
+
+    app = create_app(settings, store=store, clock=clock)
+
+    try:
+        # Missing and duplicate Host headers -> 400 (raw ASGI scope).
+        async def raw_status_code(headers: list[tuple[bytes, bytes]]) -> int:
+            sent: list[Message] = []
+
+            async def empty_receive() -> Message:
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def capture_send(msg: Message) -> None:
+                sent.append(msg)
+
+            await app(
+                {
+                    "type": "http",
+                    "asgi": {"version": "3.0"},
+                    "http_version": "1.1",
+                    "method": "GET",
+                    "scheme": "https",
+                    "path": "/status",
+                    "raw_path": b"/status",
+                    "query_string": b"",
+                    "headers": headers,
+                },
+                empty_receive,
+                capture_send,
+            )
+            return int(sent[0]["status"])
+
+        assert await raw_status_code([(b"authorization", f"Bearer {kill_token}".encode())]) == 400
+        assert (
+            await raw_status_code(
+                [
+                    (b"host", b"apex-eyes.example"),
+                    (b"host", b"apex-eyes.example"),
+                    (b"authorization", f"Bearer {kill_token}".encode()),
+                ]
+            )
+            == 400
+        )
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url=settings.public_origin,
+        ) as http:
+            # Disallowed Host -> 421 even with valid kill token.
+            bad_host = await http.get(
+                "/status",
+                headers={
+                    "Host": "attacker.example",
+                    "Authorization": f"Bearer {kill_token}",
+                },
+            )
+            assert bad_host.status_code == 421
+
+            # Non-GET method -> 405.
+            post_resp = await http.post(
+                "/status",
+                headers={"Authorization": f"Bearer {kill_token}"},
+            )
+            assert post_resp.status_code == 405
+
+            # Missing, malformed, unknown, duplicate, and revoked bearer tokens -> 401.
+            for bad_headers in (
+                [],
+                [("Authorization", "Basic dXNlcjpwYXNz")],
+                [("Authorization", "Bearer ")],
+                [("Authorization", "Bearer unknown-token")],
+                [("Authorization", f"Bearer {revoked_kill_token}")],
+                [
+                    ("Authorization", f"Bearer {kill_token}"),
+                    ("Authorization", f"Bearer {kill_token}"),
+                ],
+            ):
+                resp = await http.get("/status", headers=bad_headers)
+                assert resp.status_code == 401
+                assert resp.headers.get("cache-control") == "no-store"
+
+            # MCP access and refresh tokens strictly rejected -> 403.
+            for non_kill_token in (access_token, refresh_token):
+                resp = await http.get(
+                    "/status",
+                    headers={"Authorization": f"Bearer {non_kill_token}"},
+                )
+                assert resp.status_code == 403
+                assert resp.json()["error"] == "forbidden"
+                assert resp.headers.get("cache-control") == "no-store"
+
+            # Valid kill-only token on empty workspace -> 200 with minimal payload.
+            empty_ok = await http.get(
+                "/status",
+                headers={"Authorization": f"Bearer {kill_token}"},
+            )
+            assert empty_ok.status_code == 200
+            assert empty_ok.headers.get("cache-control") == "no-store"
+            assert empty_ok.json() == {"active": True, "repos": []}
+
+            # Multi-repo workspace: sorted slugs only, symlinked dirs and files ignored,
+            # zero host paths or file contents leaked.
+            for slug in ("zeta", "alpha"):
+                repo_dir = ws_root / slug
+                repo_dir.mkdir()
+                (repo_dir / "README.md").write_text(f"SECRET_BODY_{slug}", encoding="utf-8")
+            (ws_root / "not-a-dir.txt").write_text("FILE_AT_ROOT", encoding="utf-8")
+            (ws_root / "symlinked-repo").symlink_to(outside)
+
+            multi_ok = await http.get(
+                "/status",
+                headers={"Authorization": f"Bearer {kill_token}"},
+            )
+            assert multi_ok.status_code == 200
+            assert multi_ok.headers.get("cache-control") == "no-store"
+            assert multi_ok.json() == {"active": True, "repos": ["alpha", "zeta"]}
+            assert str(tmp_path) not in multi_ok.text
+            assert str(ws_root) not in multi_ok.text
+            assert "SECRET_BODY" not in multi_ok.text
+            assert "TOP_SECRET_OUTSIDE_CONTENT" not in multi_ok.text
+            assert "symlinked-repo" not in multi_ok.text
+
+            # Expired kill-only token -> 401.
+            assert kill_rec.expires_at is not None
+            now = kill_rec.expires_at + 1.0
+            expired_resp = await http.get(
+                "/status",
+                headers={"Authorization": f"Bearer {kill_token}"},
+            )
+            assert expired_resp.status_code == 401
+            assert expired_resp.headers.get("cache-control") == "no-store"
+    finally:
+        store.close()
