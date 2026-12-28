@@ -583,3 +583,30 @@ async def test_refresh_token_non_rotating_vs_rotating_and_revoked_client(tmp_pat
             assert old_retry.json()["error"] == "invalid_grant"
         finally:
             store.close()
+
+
+@pytest.mark.anyio
+async def test_malformed_multipart_payloads_return_400(tmp_path: Path) -> None:
+    _, _, store, http = _make_stack(tmp_path)
+    malformed_headers = {"Content-Type": "multipart/form-data"}  # Missing boundary parameter
+
+    async with http:
+        try:
+            auth_resp = await http.post(
+                "/oauth/authorize",
+                headers=malformed_headers,
+                content=b"--broken-multipart",
+            )
+            assert auth_resp.status_code == 400
+            assert "text/html" in auth_resp.headers["content-type"]
+            assert "form-action 'none'" in auth_resp.headers["Content-Security-Policy"]
+
+            token_resp = await http.post(
+                "/oauth/token",
+                headers=malformed_headers,
+                content=b"--broken-multipart",
+            )
+            assert token_resp.status_code == 400
+            assert token_resp.json()["error"] == "invalid_request"
+        finally:
+            store.close()

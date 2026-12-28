@@ -14,6 +14,8 @@ from typing import Any
 from urllib.parse import parse_qsl, unquote_plus, urlencode, urlsplit, urlunsplit
 
 from starlette.datastructures import FormData
+from starlette.exceptions import HTTPException
+from starlette.formparsers import MultiPartException
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
@@ -347,7 +349,14 @@ class OAuthService:
         )
 
     async def authorize_post(self, request: Request) -> Response:
-        form = await request.form()
+        try:
+            form = await request.form()
+        except (MultiPartException, HTTPException):
+            return _render_error_page(
+                "Invalid form submission",
+                "invalid_request: malformed form payload.",
+                status_code=400,
+            )
         client_id = _form_str(form, "client_id")
         redirect_uri = _form_str(form, "redirect_uri")
         response_type = _form_str(form, "response_type")
@@ -610,7 +619,16 @@ class OAuthService:
         )
 
     async def token_endpoint(self, request: Request) -> JSONResponse:
-        form = await request.form()
+        try:
+            form = await request.form()
+        except (MultiPartException, HTTPException):
+            return _json_response(
+                {
+                    "error": "invalid_request",
+                    "error_description": "Malformed form payload",
+                },
+                status_code=400,
+            )
         client, auth_error = self._authenticate_token_client(request, form)
         if auth_error is not None or client is None:
             return auth_error or _json_response({"error": "invalid_client"}, status_code=401)

@@ -108,6 +108,17 @@ def test_settings_rejects_non_loopback_and_invalid_values() -> None:
     assert env_settings.rg_bin == "/usr/bin/rg"
     assert env_settings.git_bin == "/usr/bin/git"
 
+    override_settings = Settings.from_env(
+        {
+            "APEX_EYES_PUBLIC_ORIGIN": "https://apex-eyes.example",
+            "APEX_EYES_ALLOWED_HOSTS": " Custom.Example , 127.0.0.1:8788 ",
+        }
+    )
+    assert override_settings.allowed_hosts == frozenset({"custom.example", "127.0.0.1:8788"})
+
+    with pytest.raises(ValueError, match="wildcards"):
+        Settings.from_env({"APEX_EYES_ALLOWED_HOSTS": "*.example"})
+
 
 @pytest.mark.anyio
 async def test_host_header_validation_body_caps_and_no_wildcard_cors(tmp_path: Path) -> None:
@@ -167,6 +178,28 @@ async def test_host_header_validation_body_caps_and_no_wildcard_cors(tmp_path: P
                     (b"host", b"127.0.0.1:8788"),
                     (b"content-length", b"0"),
                     (b"content-length", b"0"),
+                ],
+                method="POST",
+                path="/oauth/token",
+            )
+            == 400
+        )
+        assert (
+            await raw_http_status(
+                [
+                    (b"host", b"127.0.0.1:8788"),
+                    (b"content-length", b"-1"),
+                ],
+                method="POST",
+                path="/oauth/token",
+            )
+            == 400
+        )
+        assert (
+            await raw_http_status(
+                [
+                    (b"host", b"127.0.0.1:8788"),
+                    (b"content-length", b"not-an-int"),
                 ],
                 method="POST",
                 path="/oauth/token",
@@ -395,6 +428,30 @@ async def test_token_isolation_shutdown_and_mcp_streamable_http_stub(tmp_path: P
             assert (
                 await http.post("/shutdown", headers={"Authorization": "Bearer unknown"})
             ).status_code == 401
+
+            # Duplicate Authorization headers rejected on both /mcp and /shutdown (401).
+            dup_mcp = await http.post(
+                "/mcp",
+                headers=[
+                    ("Authorization", f"Bearer {access_token}"),
+                    ("Authorization", f"Bearer {access_token}"),
+                    ("Accept", "application/json, text/event-stream"),
+                    ("Content-Type", "application/json"),
+                ],
+                json={"jsonrpc": "2.0", "id": 99, "method": "ping"},
+            )
+            assert dup_mcp.status_code == 401
+            assert dup_mcp.headers["www-authenticate"] == expected_www_auth
+
+            dup_shutdown = await http.post(
+                "/shutdown",
+                headers=[
+                    ("Authorization", f"Bearer {kill_token}"),
+                    ("Authorization", f"Bearer {kill_token}"),
+                ],
+            )
+            assert dup_shutdown.status_code == 401
+            assert shutdown_called is False
 
             # Revoked client's existing access token rejected on /mcp (401).
             assert store.revoke_client(created.client.client_id) is True

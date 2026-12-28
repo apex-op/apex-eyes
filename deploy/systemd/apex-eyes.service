@@ -1,0 +1,43 @@
+[Unit]
+Description=apex-eyes strictly read-only MCP server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=apexeyes
+Group=apexeyes
+SupplementaryGroups=apexdev
+EnvironmentFile=-/etc/apex-eyes/apex-eyes.env
+WorkingDirectory=/opt/apex-eyes
+ExecStart=/opt/apex-eyes/.venv/bin/python -m apex_eyes
+Restart=no
+RuntimeMaxSec=7200
+MemoryMax=512M
+CPUQuota=50%
+StateDirectory=apex-eyes
+StateDirectoryMode=0700
+TemporaryFileSystem=/workspace:mode=0755,size=1m /workspace-git:mode=0755,size=1m
+ProtectHome=tmpfs
+ProtectSystem=strict
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+UMask=0077
+
+# Intentionally omit [Install] so this unit cannot be enabled at boot.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 import sqlite3
 import threading
 import time
@@ -24,6 +25,7 @@ from apex_eyes.crypto import (
 
 SCHEMA_VERSION = 1
 PairingStatus = Literal["ok", "invalid", "locked"]
+_TOKEN_PREFIX_RE = re.compile(r"^[0-9a-f]{8,64}$")
 
 
 class TokenKind(StrEnum):
@@ -328,6 +330,27 @@ class OAuthStore:
                     "SELECT * FROM clients WHERE revoked_at IS NULL ORDER BY created_at, client_id"
                 ).fetchall()
             return [self._row_to_client(row) for row in rows]
+
+    def add_redirect_uri(self, client_id: str, redirect_uri: str) -> ClientRecord:
+        """Register an additional exact-match redirect_uri for an active client (idempotent)."""
+        validated_uri = _validate_redirect_uri(redirect_uri)
+        with self._transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM clients WHERE client_id = ?",
+                (client_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"Client {client_id!r} not found")
+            if row["revoked_at"] is not None:
+                raise ValueError(f"Client {client_id!r} is revoked")
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO client_redirect_uris (client_id, redirect_uri)
+                VALUES (?, ?)
+                """,
+                (client_id, validated_uri),
+            )
+            return self._row_to_client(row)
 
     def verify_client_credentials(self, client_id: str, client_secret: str) -> ClientRecord | None:
         client = self.get_client(client_id)
@@ -665,6 +688,137 @@ class OAuthStore:
                 (now, token_hash),
             )
             return cur.rowcount == 1
+
+    def list_tokens(
+        self,
+        *,
+        token_type: TokenType | None = None,
+        include_revoked: bool = False,
+    ) -> list[TokenRecord]:
+        """List stored token metadata ordered by creation time and hash (never plaintext)."""
+        kind = TokenKind(token_type) if token_type is not None else None
+        with self._lock:
+            if kind is not None and include_revoked:
+                rows = self._conn.execute(
+                    """
+                    SELECT token_hash, token_type, client_id, label,
+                           created_at, expires_at, revoked_at
+                    FROM tokens
+                    WHERE token_type = ?
+                    ORDER BY created_at, token_hash
+                    """,
+                    (kind.value,),
+                ).fetchall()
+            elif kind is not None:
+                rows = self._conn.execute(
+                    """
+                    SELECT token_hash, token_type, client_id, label,
+                           created_at, expires_at, revoked_at
+                    FROM tokens
+                    WHERE token_type = ? AND revoked_at IS NULL
+                    ORDER BY created_at, token_hash
+                    """,
+                    (kind.value,),
+                ).fetchall()
+            elif include_revoked:
+                rows = self._conn.execute(
+                    """
+                    SELECT token_hash, token_type, client_id, label,
+                           created_at, expires_at, revoked_at
+                    FROM tokens
+                    ORDER BY created_at, token_hash
+                    """
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT token_hash, token_type, client_id, label,
+                           created_at, expires_at, revoked_at
+                    FROM tokens
+                    WHERE revoked_at IS NULL
+                    ORDER BY created_at, token_hash
+                    """
+                ).fetchall()
+
+            return [
+                TokenRecord(
+                    token_hash=str(row["token_hash"]),
+                    token_type=TokenKind(str(row["token_type"])),
+                    client_id=None if row["client_id"] is None else str(row["client_id"]),
+                    label=str(row["label"]),
+                    created_at=float(row["created_at"]),
+                    expires_at=None if row["expires_at"] is None else float(row["expires_at"]),
+                    revoked_at=None if row["revoked_at"] is None else float(row["revoked_at"]),
+                )
+                for row in rows
+            ]
+
+    def revoke_token_by_prefix(
+        self,
+        prefix: str,
+        *,
+        token_type: TokenType | None = None,
+    ) -> str:
+        """Revoke a single active token matching an >=8 lowercase hex hash prefix."""
+        if not _TOKEN_PREFIX_RE.fullmatch(prefix):
+            raise ValueError("Token hash prefix must be 8 to 64 lowercase hexadecimal characters")
+        kind = TokenKind(token_type) if token_type is not None else None
+        now = self._clock()
+        like_pattern = f"{prefix}%"
+
+        with self._transaction() as conn:
+            if kind is not None:
+                rows = conn.execute(
+                    """
+                    SELECT token_hash
+                    FROM tokens
+                    WHERE revoked_at IS NULL
+                      AND token_type = ?
+                      AND token_hash LIKE ?
+                    ORDER BY token_hash
+                    """,
+                    (kind.value, like_pattern),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT token_hash
+                    FROM tokens
+                    WHERE revoked_at IS NULL
+                      AND token_hash LIKE ?
+                    ORDER BY token_hash
+                    """,
+                    (like_pattern,),
+                ).fetchall()
+
+            if not rows:
+                raise ValueError(f"No active token matches hash prefix {prefix!r}")
+            if len(rows) > 1:
+                raise ValueError(
+                    f"Hash prefix {prefix!r} is ambiguous ({len(rows)} active matches); "
+                    "provide a longer prefix"
+                )
+            full_hash = str(rows[0]["token_hash"])
+            conn.execute(
+                "UPDATE tokens SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL",
+                (now, full_hash),
+            )
+            return full_hash
+
+    def revoke_all_tokens(self, *, token_type: TokenType) -> int:
+        """Revoke all active tokens of a given TokenKind and return the count revoked."""
+        kind = TokenKind(token_type)
+        now = self._clock()
+        with self._transaction() as conn:
+            cur = conn.execute(
+                """
+                UPDATE tokens
+                SET revoked_at = ?
+                WHERE token_type = ? AND revoked_at IS NULL
+                """,
+                (now, kind.value),
+            )
+            return int(cur.rowcount)
 
     def rotate_refresh_token(
         self,

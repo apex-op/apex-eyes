@@ -1,0 +1,18 @@
+[Unit]
+Description=apex-eyes ephemeral Tailscale Funnel (:443 -> 127.0.0.1:8788)
+BindsTo=apex-eyes.service
+After=apex-eyes.service tailscaled.service
+Requires=tailscaled.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/tailscale funnel --https=443 8788
+ExecStopPost=-/usr/bin/tailscale funnel --https=443 off
+Restart=no
+RuntimeMaxSec=7200
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=full
+
+# Intentionally omit [Install] so Funnel cannot be enabled at boot.
