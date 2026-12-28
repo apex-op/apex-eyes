@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "apex-eyes Badge",
+  "name": "apex-eyes",
   "version": "0.1.0",
-  "description": "Displays the active apex-eyes repository badge and a two-click global Funnel kill switch on supported LLM web UIs.",
+  "description": "Toolbar widget displaying live apex-eyes status, mounted repositories, and a two-click global Funnel kill switch.",
   "permissions": [
     "storage"
   ],
@@ -11,27 +11,24 @@
     "http://127.0.0.1/*",
     "http://localhost/*"
   ],
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
   "background": {
     "service_worker": "service_worker.js"
   },
-  "content_scripts": [
-    {
-      "matches": [
-        "https://gemini.google.com/*",
-        "https://claude.ai/*",
-        "https://chatgpt.com/*"
-      ],
-      "js": [
-        "shared.js",
-        "adapters.js",
-        "content.js"
-      ],
-      "run_at": "document_idle"
-    }
-  ],
   "action": {
-    "default_title": "apex-eyes Badge",
-    "default_popup": "popup.html"
+    "default_title": "apex-eyes",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
   },
   "options_ui": {
     "page": "popup.html",

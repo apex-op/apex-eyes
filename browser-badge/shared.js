@@ -3,15 +3,14 @@
 
   // Hard caps grounded in SPEC.md & browser resource safety:
   // - CONFIRM_WINDOW_MS: two-click kill confirmation window (SPEC.md §1/§2).
+  // - STATUS_TIMEOUT_MS: bounded outbound GET /status timeout.
   // - SHUTDOWN_TIMEOUT_MS: bounded outbound POST /shutdown timeout.
-  // - ERROR_RESET_MS: transient error banner duration before returning to Off.
-  // - THREAD_REPO_MAX_ENTRIES: LRU cap preventing unbounded localStorage growth per origin.
+  // - ERROR_RESET_MS: transient error banner duration before returning to Kill Switch.
   // - MAX_KILL_TOKEN_LENGTH / MAX_SLUG_LENGTH: bounded header/slug lengths matching server rules.
   const CONFIRM_WINDOW_MS = 3000;
+  const STATUS_TIMEOUT_MS = 5000;
   const SHUTDOWN_TIMEOUT_MS = 8000;
   const ERROR_RESET_MS = 4000;
-  const THREAD_REPO_STORAGE_KEY = "apexEyes.threadRepoMap.v1";
-  const THREAD_REPO_MAX_ENTRIES = 200;
   const MAX_KILL_TOKEN_LENGTH = 512;
   const MAX_SLUG_LENGTH = 128;
 
@@ -22,8 +21,9 @@
   });
 
   const MSG = Object.freeze({
-    KILL_FUNNEL: "APEX_EYES_KILL_FUNNEL",
     GET_STATUS: "APEX_EYES_GET_STATUS",
+    CHECK_DAEMON_STATUS: "APEX_EYES_CHECK_DAEMON_STATUS",
+    KILL_FUNNEL: "APEX_EYES_KILL_FUNNEL",
   });
 
   const KILL_ERROR_CODES = Object.freeze({
@@ -37,9 +37,6 @@
 
   const REPO_SLUG_RE = /^[A-Za-z0-9._-]{1,128}$/;
   const KILL_TOKEN_RE = /^[\x21-\x7e]{1,512}$/;
-  const STAMP_RE =
-    /\[\s*apex-eyes\s*·\s*repo\s*:\s*([^\s·\]]+)\s*·\s*branch\s*:\s*([^\]\r\n]+?)\s*\]/g;
-  const TITLE_PREFIX_RE = /^\[([A-Za-z0-9._-]{1,128})\](?:\s+|$)/;
   const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost"]);
   const HOSTNAME_RE =
     /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
@@ -55,56 +52,6 @@
       return false;
     }
     return REPO_SLUG_RE.test(value);
-  }
-
-  function sanitizeBranch(raw) {
-    if (typeof raw !== "string") {
-      return "none";
-    }
-    const cleaned = raw.replace(/[\r\n\t[\]\x00-\x1f\x7f]+/g, "").trim();
-    return cleaned.length > 0 ? cleaned.slice(0, 128) : "none";
-  }
-
-  function parseApexEyesStamps(text) {
-    if (typeof text !== "string" || text.indexOf("apex-eyes") === -1) {
-      return [];
-    }
-    const stamps = [];
-    STAMP_RE.lastIndex = 0;
-    let match = STAMP_RE.exec(text);
-    while (match !== null) {
-      const project = match[1].trim();
-      const branch = sanitizeBranch(match[2]);
-      if (isValidRepoSlug(project)) {
-        stamps.push({
-          project,
-          branch,
-          raw: match[0],
-        });
-      }
-      match = STAMP_RE.exec(text);
-    }
-    return stamps;
-  }
-
-  function pickActiveStamp(stamps) {
-    if (!Array.isArray(stamps) || stamps.length === 0) {
-      return null;
-    }
-    let fallbackWorkspace = null;
-    let latestConcrete = null;
-    for (let i = 0; i < stamps.length; i += 1) {
-      const item = stamps[i];
-      if (!item || !isValidRepoSlug(item.project)) {
-        continue;
-      }
-      if (item.project === "workspace") {
-        fallbackWorkspace = item;
-      } else {
-        latestConcrete = item;
-      }
-    }
-    return latestConcrete || fallbackWorkspace;
   }
 
   function validateOrigin(raw) {
@@ -184,182 +131,6 @@
     return { ok: true, token: raw };
   }
 
-  function stripTitlePrefix(title, expectedProject) {
-    if (typeof title !== "string") {
-      return "";
-    }
-    let current = title;
-    if (typeof expectedProject === "string" && expectedProject.length > 0) {
-      const exactPrefix = `[${expectedProject}]`;
-      if (current === exactPrefix) {
-        return "";
-      }
-      if (current.startsWith(`${exactPrefix} `)) {
-        return current.slice(exactPrefix.length + 1).trimStart();
-      }
-      return current;
-    }
-    while (TITLE_PREFIX_RE.test(current)) {
-      const match = TITLE_PREFIX_RE.exec(current);
-      if (!match || !isValidRepoSlug(match[1])) {
-        break;
-      }
-      current = current.slice(match[0].length);
-    }
-    return current;
-  }
-
-  function formatPrefixedTitle(title, project) {
-    const base = stripTitlePrefix(typeof title === "string" ? title : "");
-    if (!isValidRepoSlug(project)) {
-      return base;
-    }
-    return base ? `[${project}] ${base}` : `[${project}]`;
-  }
-
-  function createThreadRepoStore(storageImpl, options) {
-    const opts = options && typeof options === "object" ? options : {};
-    const storageKey =
-      typeof opts.key === "string" && opts.key.length > 0 ? opts.key : THREAD_REPO_STORAGE_KEY;
-    const maxEntries =
-      Number.isInteger(opts.maxEntries) && opts.maxEntries > 0
-        ? opts.maxEntries
-        : THREAD_REPO_MAX_ENTRIES;
-    const nowFn = typeof opts.now === "function" ? opts.now : Date.now;
-
-    function loadEntries() {
-      if (!storageImpl || typeof storageImpl.getItem !== "function") {
-        return [];
-      }
-      let raw = null;
-      try {
-        raw = storageImpl.getItem(storageKey);
-      } catch (_err) {
-        return [];
-      }
-      if (!raw || typeof raw !== "string") {
-        return [];
-      }
-      let parsed;
-      try {
-        parsed = JSON.parse(raw);
-      } catch (_err) {
-        return [];
-      }
-      if (!parsed || !Array.isArray(parsed.entries)) {
-        return [];
-      }
-      const clean = [];
-      const seen = new Set();
-      for (let i = 0; i < parsed.entries.length; i += 1) {
-        const pair = parsed.entries[i];
-        if (!Array.isArray(pair) || pair.length !== 2) {
-          continue;
-        }
-        const [threadId, meta] = pair;
-        if (
-          typeof threadId !== "string" ||
-          threadId.length === 0 ||
-          threadId.length > 256 ||
-          seen.has(threadId)
-        ) {
-          continue;
-        }
-        if (!meta || typeof meta !== "object" || !isValidRepoSlug(meta.project)) {
-          continue;
-        }
-        seen.add(threadId);
-        clean.push([
-          threadId,
-          {
-            project: meta.project,
-            branch: sanitizeBranch(meta.branch),
-            updatedAt: typeof meta.updatedAt === "number" ? meta.updatedAt : 0,
-          },
-        ]);
-      }
-      if (clean.length > maxEntries) {
-        return clean.slice(clean.length - maxEntries);
-      }
-      return clean;
-    }
-
-    function saveEntries(entries) {
-      if (!storageImpl || typeof storageImpl.setItem !== "function") {
-        return false;
-      }
-      try {
-        storageImpl.setItem(storageKey, JSON.stringify({ v: 1, entries }));
-        return true;
-      } catch (_err) {
-        return false;
-      }
-    }
-
-    function get(threadId) {
-      if (typeof threadId !== "string" || threadId.length === 0) {
-        return null;
-      }
-      const entries = loadEntries();
-      const idx = entries.findIndex((item) => item[0] === threadId);
-      if (idx === -1) {
-        return null;
-      }
-      const [found] = entries.splice(idx, 1);
-      entries.push(found);
-      saveEntries(entries);
-      return { ...found[1] };
-    }
-
-    function set(threadId, stamp) {
-      if (
-        typeof threadId !== "string" ||
-        threadId.length === 0 ||
-        threadId.length > 256 ||
-        !stamp ||
-        !isValidRepoSlug(stamp.project)
-      ) {
-        return false;
-      }
-      const entries = loadEntries().filter((item) => item[0] !== threadId);
-      entries.push([
-        threadId,
-        {
-          project: stamp.project,
-          branch: sanitizeBranch(stamp.branch),
-          updatedAt: nowFn(),
-        },
-      ]);
-      while (entries.length > maxEntries) {
-        entries.shift();
-      }
-      return saveEntries(entries);
-    }
-
-    function remove(threadId) {
-      if (typeof threadId !== "string" || threadId.length === 0) {
-        return false;
-      }
-      const entries = loadEntries();
-      const next = entries.filter((item) => item[0] !== threadId);
-      if (next.length === entries.length) {
-        return false;
-      }
-      return saveEntries(next);
-    }
-
-    function size() {
-      return loadEntries().length;
-    }
-
-    return {
-      get,
-      set,
-      delete: remove,
-      size,
-    };
-  }
-
   function mapKillFailureStatus(response) {
     const code = response && typeof response.code === "string" ? response.code : "";
     const status = response && typeof response.status === "number" ? response.status : null;
@@ -372,12 +143,12 @@
       case KILL_ERROR_CODES.NOT_CONFIGURED:
         return {
           label: "Setup needed",
-          detail: detail || "Configure origin and kill token in the apex-eyes extension popup.",
+          detail: detail || "Configure origin and kill token in Settings.",
         };
       case KILL_ERROR_CODES.PERMISSION_DENIED:
         return {
           label: "Grant host",
-          detail: detail || "Open the apex-eyes popup and save to grant origin permission.",
+          detail: detail || "Open Settings and click Save to grant origin permission.",
         };
       case KILL_ERROR_CODES.AUTH_ERROR:
         return {
@@ -421,7 +192,7 @@
 
     let state = Object.freeze({
       status: "idle",
-      label: "Off",
+      label: "Kill Switch",
       detail: "Click twice within 3s to stop apex-eyes and Tailscale Funnel.",
     });
     let confirmTimerId = null;
@@ -450,7 +221,7 @@
       clearAllTimers();
       return setState({
         status: "idle",
-        label: "Off",
+        label: "Kill Switch",
         detail: "Click twice within 3s to stop apex-eyes and Tailscale Funnel.",
       });
     }
@@ -479,7 +250,7 @@
         clearAllTimers();
         setState({
           status: "confirming",
-          label: "Kill Funnel?",
+          label: "Confirm Kill?",
           detail: "Click again within 3s to stop apex-eyes and Tailscale Funnel (Esc to cancel).",
         });
         confirmTimerId = setTimer(() => {
@@ -551,24 +322,17 @@
 
   const exported = Object.freeze({
     CONFIRM_WINDOW_MS,
+    STATUS_TIMEOUT_MS,
     SHUTDOWN_TIMEOUT_MS,
     ERROR_RESET_MS,
-    THREAD_REPO_STORAGE_KEY,
-    THREAD_REPO_MAX_ENTRIES,
     MAX_KILL_TOKEN_LENGTH,
     MAX_SLUG_LENGTH,
     STORAGE_KEYS,
     MSG,
     KILL_ERROR_CODES,
     isValidRepoSlug,
-    sanitizeBranch,
-    parseApexEyesStamps,
-    pickActiveStamp,
     validateOrigin,
     validateKillToken,
-    stripTitlePrefix,
-    formatPrefixedTitle,
-    createThreadRepoStore,
     mapKillFailureStatus,
     createKillSwitchController,
   });

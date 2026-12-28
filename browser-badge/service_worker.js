@@ -2,17 +2,14 @@
   "use strict";
 
   if (typeof importScripts === "function") {
-    importScripts("shared.js", "adapters.js");
+    importScripts("shared.js");
   }
 
   const shared =
     globalScope.ApexEyesShared ||
     (typeof require === "function" ? require("./shared.js") : null);
-  const adapters =
-    globalScope.ApexEyesAdapters ||
-    (typeof require === "function" ? require("./adapters.js") : null);
 
-  if (!shared || !adapters) {
+  if (!shared) {
     return;
   }
 
@@ -28,21 +25,48 @@
   }
 
   function isAuthorizedSender(sender, runtimeId) {
-    if (isExtensionPageSender(sender, runtimeId)) {
-      return true;
+    return isExtensionPageSender(sender, runtimeId);
+  }
+
+  async function resolveAuthorizedConfig({ storage, permissions }) {
+    const stored = await storage.get([shared.STORAGE_KEYS.ORIGIN, shared.STORAGE_KEYS.KILL_TOKEN]);
+    const originCheck = shared.validateOrigin(stored ? stored[shared.STORAGE_KEYS.ORIGIN] : "");
+    const tokenCheck = shared.validateKillToken(
+      stored ? stored[shared.STORAGE_KEYS.KILL_TOKEN] : ""
+    );
+
+    if (!originCheck.ok || !tokenCheck.ok) {
+      return {
+        ok: false,
+        code: shared.KILL_ERROR_CODES.NOT_CONFIGURED,
+        error: "Configure a valid apex-eyes origin and kill token in Settings.",
+      };
     }
-    if (!sender || typeof runtimeId !== "string" || runtimeId.length === 0) {
-      return false;
+
+    let hasPermission = false;
+    if (permissions && typeof permissions.contains === "function") {
+      try {
+        hasPermission = Boolean(
+          await permissions.contains({ origins: [originCheck.permissionPattern] })
+        );
+      } catch (_err) {
+        hasPermission = false;
+      }
     }
-    if (sender.id !== runtimeId) {
-      return false;
+
+    if (!hasPermission) {
+      return {
+        ok: false,
+        code: shared.KILL_ERROR_CODES.PERMISSION_DENIED,
+        error: "Host permission not granted for the configured apex-eyes origin.",
+      };
     }
-    if (sender.tab) {
-      const senderUrl =
-        typeof sender.url === "string" && sender.url.length > 0 ? sender.url : sender.tab.url;
-      return adapters.isSupportedSenderUrl(senderUrl);
-    }
-    return false;
+
+    return {
+      ok: true,
+      origin: originCheck.origin,
+      token: tokenCheck.token,
+    };
   }
 
   async function handleGetStatus({ storage, permissions }) {
@@ -71,40 +95,14 @@
     };
   }
 
-  async function handleKillRequest({ storage, permissions, fetchImpl, timeoutMs }) {
+  async function handleLiveStatusRequest({ storage, permissions, fetchImpl, timeoutMs }) {
     const effectiveTimeout =
-      Number.isInteger(timeoutMs) && timeoutMs > 0 ? timeoutMs : shared.SHUTDOWN_TIMEOUT_MS;
+      Number.isInteger(timeoutMs) && timeoutMs > 0 ? timeoutMs : shared.STATUS_TIMEOUT_MS;
     const doFetch = typeof fetchImpl === "function" ? fetchImpl : fetch;
 
-    const stored = await storage.get([shared.STORAGE_KEYS.ORIGIN, shared.STORAGE_KEYS.KILL_TOKEN]);
-    const originCheck = shared.validateOrigin(stored ? stored[shared.STORAGE_KEYS.ORIGIN] : "");
-    const tokenCheck = shared.validateKillToken(
-      stored ? stored[shared.STORAGE_KEYS.KILL_TOKEN] : ""
-    );
-
-    if (!originCheck.ok || !tokenCheck.ok) {
-      return {
-        ok: false,
-        code: shared.KILL_ERROR_CODES.NOT_CONFIGURED,
-        error: "Configure a valid apex-eyes origin and kill token in the extension popup.",
-      };
-    }
-
-    let hasPermission = false;
-    try {
-      hasPermission = Boolean(
-        await permissions.contains({ origins: [originCheck.permissionPattern] })
-      );
-    } catch (_err) {
-      hasPermission = false;
-    }
-
-    if (!hasPermission) {
-      return {
-        ok: false,
-        code: shared.KILL_ERROR_CODES.PERMISSION_DENIED,
-        error: "Host permission not granted for the configured apex-eyes origin.",
-      };
+    const config = await resolveAuthorizedConfig({ storage, permissions });
+    if (!config.ok) {
+      return config;
     }
 
     const controller = new AbortController();
@@ -113,10 +111,112 @@
     }, effectiveTimeout);
 
     try {
-      const response = await doFetch(`${originCheck.origin}/shutdown`, {
+      const response = await doFetch(`${config.origin}/status`, {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${config.token}`,
+          Accept: "application/json",
+        },
+        cache: "no-store",
+        credentials: "omit",
+        redirect: "error",
+        signal: controller.signal,
+      });
+
+      if (response.status === 200) {
+        let payload = null;
+        try {
+          payload = await response.json();
+        } catch (_err) {
+          payload = null;
+        }
+        if (
+          payload &&
+          typeof payload === "object" &&
+          typeof payload.active === "boolean" &&
+          Array.isArray(payload.repos)
+        ) {
+          const seen = new Set();
+          const repos = [];
+          for (let i = 0; i < payload.repos.length; i += 1) {
+            const slug = payload.repos[i];
+            if (shared.isValidRepoSlug(slug) && !seen.has(slug)) {
+              seen.add(slug);
+              repos.push(slug);
+            }
+          }
+          repos.sort();
+          return {
+            ok: true,
+            active: payload.active,
+            repos,
+            status: 200,
+          };
+        }
+        return {
+          ok: false,
+          code: shared.KILL_ERROR_CODES.HTTP_ERROR,
+          status: 200,
+          error: "Unexpected payload from /status endpoint.",
+        };
+      }
+
+      if (response.status === 401 || response.status === 403) {
+        return {
+          ok: false,
+          code: shared.KILL_ERROR_CODES.AUTH_ERROR,
+          status: response.status,
+          error:
+            response.status === 403
+              ? "Token rejected: a dedicated kill-only token is required."
+              : "Kill token unauthorized or revoked.",
+        };
+      }
+
+      return {
+        ok: false,
+        code: shared.KILL_ERROR_CODES.HTTP_ERROR,
+        status: response.status,
+        error: `Status request failed with HTTP ${response.status}.`,
+      };
+    } catch (err) {
+      if (err && err.name === "AbortError") {
+        return {
+          ok: false,
+          code: shared.KILL_ERROR_CODES.NETWORK_ERROR,
+          error: "Status request timed out.",
+        };
+      }
+      return {
+        ok: false,
+        code: shared.KILL_ERROR_CODES.NETWORK_ERROR,
+        error: "Could not reach configured apex-eyes origin.",
+      };
+    } finally {
+      clearTimeout(timerId);
+    }
+  }
+
+  async function handleKillRequest({ storage, permissions, fetchImpl, timeoutMs }) {
+    const effectiveTimeout =
+      Number.isInteger(timeoutMs) && timeoutMs > 0 ? timeoutMs : shared.SHUTDOWN_TIMEOUT_MS;
+    const doFetch = typeof fetchImpl === "function" ? fetchImpl : fetch;
+
+    const config = await resolveAuthorizedConfig({ storage, permissions });
+    if (!config.ok) {
+      return config;
+    }
+
+    const controller = new AbortController();
+    const timerId = setTimeout(() => {
+      controller.abort();
+    }, effectiveTimeout);
+
+    try {
+      const response = await doFetch(`${config.origin}/shutdown`, {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${tokenCheck.token}`,
+          Authorization: `Bearer ${config.token}`,
           Accept: "application/json",
         },
         cache: "no-store",
@@ -183,6 +283,7 @@
     isExtensionPageSender,
     isAuthorizedSender,
     handleGetStatus,
+    handleLiveStatusRequest,
     handleKillRequest,
   });
 
@@ -204,15 +305,16 @@
         return false;
       }
 
+      if (!isExtensionPageSender(sender, chrome.runtime.id)) {
+        sendResponse({
+          ok: false,
+          code: shared.KILL_ERROR_CODES.UNAUTHORIZED_SENDER,
+          error: "Messages are restricted to the apex-eyes extension popup.",
+        });
+        return false;
+      }
+
       if (message.type === shared.MSG.GET_STATUS) {
-        if (!isExtensionPageSender(sender, chrome.runtime.id)) {
-          sendResponse({
-            ok: false,
-            code: shared.KILL_ERROR_CODES.UNAUTHORIZED_SENDER,
-            error: "Status query restricted to extension popup.",
-          });
-          return false;
-        }
         handleGetStatus({
           storage: chrome.storage.local,
           permissions: chrome.permissions,
@@ -222,21 +324,31 @@
             sendResponse({
               ok: false,
               code: shared.KILL_ERROR_CODES.NETWORK_ERROR,
-              error: "Failed to read extension status.",
+              error: "Failed to read extension configuration.",
+            });
+          });
+        return true;
+      }
+
+      if (message.type === shared.MSG.CHECK_DAEMON_STATUS) {
+        handleLiveStatusRequest({
+          storage: chrome.storage.local,
+          permissions: chrome.permissions,
+          fetchImpl: fetch,
+          timeoutMs: shared.STATUS_TIMEOUT_MS,
+        })
+          .then(sendResponse)
+          .catch(() => {
+            sendResponse({
+              ok: false,
+              code: shared.KILL_ERROR_CODES.NETWORK_ERROR,
+              error: "Unexpected failure querying daemon status.",
             });
           });
         return true;
       }
 
       if (message.type === shared.MSG.KILL_FUNNEL) {
-        if (!isAuthorizedSender(sender, chrome.runtime.id)) {
-          sendResponse({
-            ok: false,
-            code: shared.KILL_ERROR_CODES.UNAUTHORIZED_SENDER,
-            error: "Unauthorized message sender.",
-          });
-          return false;
-        }
         handleKillRequest({
           storage: chrome.storage.local,
           permissions: chrome.permissions,
