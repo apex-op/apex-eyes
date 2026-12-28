@@ -15,7 +15,7 @@ from starlette.routing import Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from apex_eyes.config import Settings
-from apex_eyes.mcp_stub import build_mcp_http_app, build_mcp_server
+from apex_eyes.mcp_server import build_mcp_http_app, build_mcp_server
 from apex_eyes.oauth import OAuthService, create_oauth_routes
 from apex_eyes.storage import OAuthStore, TokenKind
 
@@ -104,8 +104,13 @@ class SecurityHardeningMiddleware:
             )
             return
 
+        method = str(scope.get("method", "GET")).upper()
+        path = str(scope.get("path", ""))
+        exempt_concurrency = method == "POST" and path == "/shutdown"
+
         # 2. Bounded concurrency guard (fails fast with 503 when saturated).
-        if self._in_flight >= self._settings.max_concurrent_requests:
+        # POST /shutdown is exempt so the emergency kill switch still works under saturation.
+        if not exempt_concurrency and self._in_flight >= self._settings.max_concurrent_requests:
             await _send_json(
                 send,
                 {
@@ -116,7 +121,8 @@ class SecurityHardeningMiddleware:
             )
             return
 
-        self._in_flight += 1
+        if not exempt_concurrency:
+            self._in_flight += 1
         try:
             # 3. Request body cap on both Content-Length and streamed/chunked payloads.
             content_lengths = _get_header_values(headers, b"content-length")
@@ -165,7 +171,6 @@ class SecurityHardeningMiddleware:
                     )
                     return
 
-            method = str(scope.get("method", "GET")).upper()
             has_transfer_encoding = len(_get_header_values(headers, b"transfer-encoding")) > 0
             inner_receive = receive
 
@@ -226,7 +231,8 @@ class SecurityHardeningMiddleware:
 
             await self._app(scope, inner_receive, safe_send)
         finally:
-            self._in_flight -= 1
+            if not exempt_concurrency:
+                self._in_flight -= 1
 
 
 class _AuthenticatedMcpEndpoint:
@@ -271,7 +277,7 @@ def create_app(
     oauth_store = OAuthStore(settings.db_path, clock=clock_fn) if store is None else store
 
     oauth_service = OAuthService(settings=settings, store=oauth_store, clock=clock_fn)
-    mcp_server = build_mcp_server()
+    mcp_server = build_mcp_server(settings, clock=clock_fn)
     mcp_http_app = build_mcp_http_app(mcp_server, max_body_bytes=settings.max_body_bytes)
     mcp_endpoint = _AuthenticatedMcpEndpoint(
         mcp_app=mcp_http_app,

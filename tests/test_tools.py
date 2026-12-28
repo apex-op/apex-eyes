@@ -1,0 +1,645 @@
+"""Functional & Streamable HTTP tests for the 5 strictly read-only MCP tools."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+import subprocess
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from mcp.server.mcpserver.exceptions import ToolError
+from starlette.types import ASGIApp, Message
+
+from apex_eyes.app import create_app
+from apex_eyes.config import Settings
+from apex_eyes.storage import OAuthStore
+from apex_eyes.tools import (
+    DIFF_MAX_BYTES,
+    LIST_MAX_PATHS,
+    READ_MAX_BYTES,
+    READ_MAX_LINES,
+    SEARCH_MAX_BYTES,
+    SEARCH_MAX_MATCHES,
+    ReadOnlyToolset,
+)
+
+
+@asynccontextmanager
+async def _run_lifespan(app: ASGIApp) -> AsyncIterator[None]:
+    startup_complete = asyncio.Event()
+    shutdown_trigger = asyncio.Event()
+    shutdown_complete = asyncio.Event()
+    lifespan_error: list[BaseException] = []
+
+    async def receive() -> Message:
+        if not startup_complete.is_set():
+            return {"type": "lifespan.startup"}
+        await shutdown_trigger.wait()
+        return {"type": "lifespan.shutdown"}
+
+    async def send(message: Message) -> None:
+        msg_type = message["type"]
+        if msg_type == "lifespan.startup.complete":
+            startup_complete.set()
+        elif msg_type == "lifespan.shutdown.complete":
+            shutdown_complete.set()
+        elif msg_type in {"lifespan.startup.failed", "lifespan.shutdown.failed"}:
+            lifespan_error.append(RuntimeError(str(message.get("message", msg_type))))
+            startup_complete.set()
+            shutdown_complete.set()
+
+    async def _run_app() -> None:
+        await app({"type": "lifespan", "asgi": {"version": "3.0"}}, receive, send)
+
+    task: asyncio.Task[None] = asyncio.create_task(_run_app())
+    await startup_complete.wait()
+    if lifespan_error:
+        await task
+        raise lifespan_error[0]
+    try:
+        yield
+    finally:
+        shutdown_trigger.set()
+        await shutdown_complete.wait()
+        await task
+        if lifespan_error:
+            raise lifespan_error[0]
+
+
+def _git(cwd: Path, *args: str) -> str:
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test Author",
+        "GIT_AUTHOR_EMAIL": "test@example.local",
+        "GIT_COMMITTER_NAME": "Test Author",
+        "GIT_COMMITTER_EMAIL": "test@example.local",
+    }
+    res = subprocess.run(  # noqa: S603
+        ["/usr/bin/git", *args],
+        cwd=cwd,
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return res.stdout
+
+
+def _init_repo(repo_dir: Path, *, branch: str = "main", commit: bool = True) -> Path:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    _git(repo_dir, "init", "-q", "-b", branch)
+    if commit:
+        (repo_dir / "README.md").write_text("# Demo Repo\nLine two\n", encoding="utf-8")
+        (repo_dir / "src").mkdir(exist_ok=True)
+        (repo_dir / "src" / "app.py").write_text(
+            'def greet(name: str) -> str:\n    return f"hello {name}"\n',
+            encoding="utf-8",
+        )
+        _git(repo_dir, "add", "-A")
+        _git(repo_dir, "commit", "-q", "-m", "initial commit")
+    return repo_dir
+
+
+def _make_settings(tmp_path: Path) -> Settings:
+    ws = tmp_path / "workspace"
+    ws_git = tmp_path / "workspace-git"
+    ws.mkdir(exist_ok=True)
+    ws_git.mkdir(exist_ok=True)
+    return Settings(
+        db_path=tmp_path / "oauth.sqlite3",
+        workspace_root=ws,
+        workspace_git_root=ws_git,
+    )
+
+
+def _parse_mcp_response(resp: httpx.Response) -> dict[str, Any]:
+    content_type = resp.headers.get("content-type", "")
+    if content_type.startswith("application/json"):
+        data: dict[str, Any] = resp.json()
+        return data
+    for line in resp.text.splitlines():
+        if line.startswith("data:"):
+            parsed: dict[str, Any] = json.loads(line[len("data:") :].strip())
+            return parsed
+    raise AssertionError(f"No JSON/SSE payload in response: {resp.text!r}")
+
+
+@pytest.mark.anyio
+async def test_list_workspace_depth_collapse_cap_and_multi_repo(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    repo = _init_repo(settings.workspace_root / "alpha", branch="main")
+    (repo / "node_modules" / "pkg").mkdir(parents=True)
+    (repo / "node_modules" / "pkg" / "index.js").write_text("module.exports = 1;\n")
+    (repo / "a" / "b" / "c" / "d").mkdir(parents=True)
+    (repo / "a" / "b" / "c" / "d" / "deep.txt").write_text("deep\n")
+
+    toolset = ReadOnlyToolset(settings)
+
+    # Single repo auto-selected, default max_depth=3, node_modules collapsed.
+    out = await toolset.list_workspace()
+    lines = out.splitlines()
+    assert lines[0] == "[apex-eyes · repo: alpha · branch: main]"
+    assert "README.md" in out
+    assert "src/app.py" in out
+    assert "node_modules/ (collapsed)" in out
+    assert "node_modules/pkg/index.js" not in out
+    assert "a/b/c/d/deep.txt" not in out
+
+    # Explicit max_depth=5 reveals deeper file.
+    deep_out = await toolset.list_workspace(max_depth=5)
+    assert "a/b/c/d/deep.txt" in deep_out
+
+    # Explicitly targeting collapsed dir lists its children.
+    nm_out = await toolset.list_workspace(path="node_modules")
+    assert "node_modules/pkg/index.js" in nm_out
+
+    # Invalid max_depth rejected.
+    with pytest.raises(ToolError, match="max_depth"):
+        await toolset.list_workspace(max_depth=0)
+
+    # Multi-repo index when >1 repos mounted and repo omitted.
+    _init_repo(settings.workspace_root / "beta", branch="dev")
+    multi_out = await toolset.list_workspace()
+    assert multi_out.splitlines()[0] == "[apex-eyes · repo: workspace · branch: multi]"
+    assert "- alpha (branch: main)" in multi_out
+    assert "- beta (branch: dev)" in multi_out
+
+    # Non-list tool requires explicit repo when >1 mounted.
+    with pytest.raises(ToolError, match="alpha, beta"):
+        await toolset.read_file("README.md")
+
+    # Explicit repo succeeds.
+    beta_read = await toolset.read_file("README.md", repo="beta")
+    assert beta_read.splitlines()[0] == "[apex-eyes · repo: beta · branch: dev]"
+
+    # Hard cap of 500 paths.
+    many_dir = repo / "many"
+    many_dir.mkdir()
+    for i in range(LIST_MAX_PATHS + 35):
+        (many_dir / f"f_{i:04d}.txt").write_text("x\n")
+    capped = await toolset.list_workspace(repo="alpha", path="many")
+    assert f"limit of {LIST_MAX_PATHS} paths" in capped
+    listed_files = [ln for ln in capped.splitlines() if ln.startswith("many/f_")]
+    assert len(listed_files) == LIST_MAX_PATHS
+
+
+@pytest.mark.anyio
+async def test_read_file_ranges_caps_and_mtime_drift(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    repo = _init_repo(settings.workspace_root / "demo", branch="main")
+
+    now = 1_700_000_000.0
+    toolset = ReadOnlyToolset(settings, clock=lambda: now)
+
+    # Fresh file (<2s mtime drift) emits concurrency note.
+    fresh_file = repo / "fresh.txt"
+    fresh_file.write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
+    os.utime(fresh_file, (now - 0.5, now - 0.5))
+
+    fresh_out = await toolset.read_file("fresh.txt", start_line=2, end_line=3)
+    assert fresh_out.splitlines()[0] == "[apex-eyes · repo: demo · branch: main]"
+    assert "<2s ago" in fresh_out
+    assert "2: beta" in fresh_out
+    assert "3: gamma" in fresh_out
+    assert "1: alpha" not in fresh_out
+
+    # Backdated file does NOT emit drift note.
+    old_file = repo / "old.txt"
+    old_file.write_text("line1\nline2\n", encoding="utf-8")
+    os.utime(old_file, (now - 60.0, now - 60.0))
+    old_out = await toolset.read_file("old.txt")
+    assert "<2s ago" not in old_out
+    assert "1: line1" in old_out
+
+    # 400-line hard cap.
+    long_file = repo / "long.txt"
+    long_file.write_text("\n".join(f"row-{i}" for i in range(1, 550)) + "\n", encoding="utf-8")
+    os.utime(long_file, (now - 60.0, now - 60.0))
+    long_out = await toolset.read_file("long.txt")
+    assert f"limit of {READ_MAX_LINES} lines" in long_out
+    assert "400: row-400" in long_out
+    assert "401: row-401" not in long_out
+    assert len(long_out.encode("utf-8")) <= READ_MAX_BYTES
+
+    # 48 KiB byte cap (even under 400 lines).
+    wide_file = repo / "wide.txt"
+    wide_file.write_text("\n".join("A" * 500 for _ in range(200)) + "\n", encoding="utf-8")
+    os.utime(wide_file, (now - 60.0, now - 60.0))
+    wide_out = await toolset.read_file("wide.txt")
+    assert "limit of 48 KiB" in wide_out
+    assert len(wide_out.encode("utf-8")) <= READ_MAX_BYTES
+
+    # Invalid line ranges rejected.
+    with pytest.raises(ToolError, match="start_line"):
+        await toolset.read_file("old.txt", start_line=0)
+    with pytest.raises(ToolError, match="end_line"):
+        await toolset.read_file("old.txt", start_line=5, end_line=3)
+
+
+@pytest.mark.anyio
+async def test_read_file_large_newline_free_bounds(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    repo = _init_repo(settings.workspace_root / "minified", branch="main")
+    now = 1_700_000_000.0
+    toolset = ReadOnlyToolset(settings, clock=lambda: now)
+
+    # Medium newline-free file (~128 KiB): start_line=1 clips cleanly to <=48 KiB;
+    # start_line=2 scans cleanly without buffering and reports 1 line.
+    med_file = repo / "bundle.min.js"
+    med_file.write_bytes(b"X" * (128 * 1024))
+    os.utime(med_file, (now - 60.0, now - 60.0))
+
+    med_out = await toolset.read_file("bundle.min.js", start_line=1)
+    assert med_out.splitlines()[0] == "[apex-eyes · repo: minified · branch: main]"
+    assert "limit of 48 KiB" in med_out
+    assert "1: XXXXX" in med_out
+    assert len(med_out.encode("utf-8")) <= READ_MAX_BYTES
+
+    past_eof = await toolset.read_file("bundle.min.js", start_line=2)
+    assert "beyond end of file: 1 lines" in past_eof
+
+    # Oversized newline-free file (11 MiB > READ_MAX_SCAN_BYTES):
+    # start_line=1 stops at ~48 KiB cleanly; start_line=2 triggers the 10 MiB scan limit.
+    huge_file = repo / "huge.min.js"
+    huge_file.write_bytes(b"Z" * (11 * 1024 * 1024))
+    os.utime(huge_file, (now - 60.0, now - 60.0))
+
+    huge_start1 = await toolset.read_file("huge.min.js", start_line=1)
+    assert "limit of 48 KiB" in huge_start1
+    assert len(huge_start1.encode("utf-8")) <= READ_MAX_BYTES
+
+    with pytest.raises(ToolError, match="10 MiB scan limit"):
+        await toolset.read_file("huge.min.js", start_line=2)
+
+
+@pytest.mark.anyio
+async def test_search_code_literal_regex_case_glob_and_caps(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    repo = _init_repo(settings.workspace_root / "code", branch="main")
+    (repo / "src" / "expr.py").write_text(
+        "val = arr[0].calc(a+b)\nOTHER = 42\nitem_123 = True\n",
+        encoding="utf-8",
+    )
+    (repo / "notes.md").write_text("val = arr[0].calc(a+b)\n", encoding="utf-8")
+
+    toolset = ReadOnlyToolset(settings)
+
+    # Literal fixed-string (-F) default handles regex metacharacters cleanly.
+    lit_out = await toolset.search_code("arr[0].calc(a+b)")
+    assert lit_out.splitlines()[0] == "[apex-eyes · repo: code · branch: main]"
+    assert "src/expr.py:1:" in lit_out
+    assert "notes.md:1:" in lit_out
+
+    # Glob filter scopes to .py only.
+    glob_out = await toolset.search_code("arr[0].calc(a+b)", glob="*.py")
+    assert "src/expr.py:1:" in glob_out
+    assert "notes.md" not in glob_out
+
+    # Regex mode.
+    rx_out = await toolset.search_code(r"item_\d+", regex=True)
+    assert "src/expr.py:3:" in rx_out
+
+    # Case sensitivity.
+    ci_out = await toolset.search_code("other", case_sensitive=False)
+    assert "OTHER = 42" in ci_out
+    cs_out = await toolset.search_code("other", case_sensitive=True)
+    assert "(no matches)" in cs_out
+
+    # 60-match hard cap.
+    many_matches = repo / "src" / "many.txt"
+    many_matches.write_text("\n".join(f"NEEDLE_TOKEN line {i}" for i in range(120)) + "\n")
+    capped_matches = await toolset.search_code("NEEDLE_TOKEN", path="src/many.txt")
+    assert f"limit of {SEARCH_MAX_MATCHES} matches" in capped_matches
+    assert len(capped_matches.encode("utf-8")) <= SEARCH_MAX_BYTES
+    hit_lines = [ln for ln in capped_matches.splitlines() if ln.startswith("src/many.txt:")]
+    assert len(hit_lines) == SEARCH_MAX_MATCHES
+
+    # 32 KiB byte cap (long nested path + 220-char lines hit 32 KiB before 60 matches).
+    deep_dir = repo / ("a" * 80) / ("b" * 80) / ("c" * 80) / ("d" * 80) / ("e" * 80) / ("f" * 80)
+    deep_dir.mkdir(parents=True)
+    wide_search = deep_dir / ("long_filename_" + ("z" * 120) + ".txt")
+    wide_search.write_text(
+        "\n".join(f"BYTECAP_NEEDLE_{i:02d}_" + ("Q" * 190) for i in range(55)) + "\n",
+        encoding="utf-8",
+    )
+    byte_capped = await toolset.search_code("BYTECAP_NEEDLE_")
+    assert "limit of 32 KiB" in byte_capped
+    assert len(byte_capped.encode("utf-8")) <= SEARCH_MAX_BYTES
+
+
+@pytest.mark.anyio
+async def test_git_status_and_git_diff_lockfiles_cap_and_detached_head(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    repo = _init_repo(settings.workspace_root / "proj", branch="main")
+    (repo / "uv.lock").write_text("version = 1\n")
+    (repo / "package-lock.json").write_text('{"lockfileVersion": 3}\n')
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "add lockfiles")
+
+    # Modify tracked code + lockfiles, plus add an untracked file.
+    (repo / "src" / "app.py").write_text(
+        'def greet(name: str) -> str:\n    return f"hi {name}!"\n',
+        encoding="utf-8",
+    )
+    (repo / "uv.lock").write_text("version = 2\n")
+    (repo / "package-lock.json").write_text('{"lockfileVersion": 4}\n')
+    (repo / "untracked.txt").write_text("hello\n")
+
+    toolset = ReadOnlyToolset(settings)
+
+    # git_status shows porcelain v2 + recent commits.
+    status_out = await toolset.git_status()
+    assert status_out.splitlines()[0] == "[apex-eyes · repo: proj · branch: main]"
+    assert "# branch.head main" in status_out
+    assert "src/app.py" in status_out
+    assert "? untracked.txt" in status_out
+    assert "add lockfiles" in status_out
+    assert "initial commit" in status_out
+
+    # git_diff excludes lockfiles by default and prepends --stat.
+    diff_default = await toolset.git_diff()
+    assert diff_default.splitlines()[0] == "[apex-eyes · repo: proj · branch: main]"
+    assert "Diff summary:" in diff_default
+    assert "src/app.py" in diff_default
+    assert "uv.lock" not in diff_default
+    assert "package-lock.json" not in diff_default
+
+    # include_lockfiles=True includes lockfiles.
+    diff_with_locks = await toolset.git_diff(include_lockfiles=True)
+    assert "uv.lock" in diff_with_locks
+    assert "package-lock.json" in diff_with_locks
+
+    # staged=True shows staged diff only.
+    _git(repo, "add", "src/app.py")
+    diff_staged = await toolset.git_diff(staged=True)
+    assert "hi {name}!" in diff_staged
+
+    # base ref comparison.
+    diff_base = await toolset.git_diff(base="HEAD~1", path="src/app.py")
+    assert "hi {name}!" in diff_base
+
+    # 64 KiB diff cap.
+    (repo / "huge.txt").write_text("\n".join(f"line-{i:05d}-" + ("X" * 90) for i in range(1200)))
+    _git(repo, "add", "huge.txt")
+    huge_diff = await toolset.git_diff(staged=True)
+    assert "exceeded 64 KiB limit" in huge_diff
+    assert len(huge_diff.encode("utf-8")) <= DIFF_MAX_BYTES
+
+    # Detached HEAD branch stamp.
+    _git(repo, "commit", "-q", "-m", "commit changes")
+    sha = _git(repo, "rev-parse", "--short", "HEAD").strip()
+    _git(repo, "checkout", "-q", "--detach", "HEAD")
+    detached_status = await toolset.git_status()
+    assert detached_status.splitlines()[0] == f"[apex-eyes · repo: proj · branch: detached@{sha}]"
+
+    # Unborn HEAD repo handled cleanly.
+    unborn = _init_repo(settings.workspace_root / "fresh-git", branch="main", commit=False)
+    (unborn / "first.txt").write_text("hi\n")
+    unborn_status = await toolset.git_status(repo="fresh-git")
+    assert unborn_status.splitlines()[0] == "[apex-eyes · repo: fresh-git · branch: main]"
+    assert "(no commits yet)" in unborn_status
+
+    # Non-git dir handled cleanly.
+    plain = settings.workspace_root / "plain-dir"
+    plain.mkdir()
+    (plain / "doc.txt").write_text("hello\n")
+    plain_list = await toolset.list_workspace(repo="plain-dir")
+    assert plain_list.splitlines()[0] == "[apex-eyes · repo: plain-dir · branch: none]"
+    with pytest.raises(ToolError, match="not a git repository"):
+        await toolset.git_status(repo="plain-dir")
+
+
+@pytest.mark.anyio
+async def test_linked_worktree_resolution_via_workspace_git(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+
+    # Create a real repo + linked worktree outside workspace_root, then simulate bind-mounts:
+    # /workspace/<slug> -> worktree working dir
+    # /workspace-git/<slug> -> parent repo .git directory
+    host_area = tmp_path / "host"
+    main_repo = _init_repo(host_area / "main-repo", branch="main")
+    worktree_dir = host_area / "wt-feature"
+    _git(main_repo, "worktree", "add", "-q", "-b", "feat/worktree-test", str(worktree_dir))
+    (worktree_dir / "src" / "app.py").write_text(
+        'def greet(name: str) -> str:\n    return f"worktree {name}"\n',
+        encoding="utf-8",
+    )
+
+    shutil.copytree(worktree_dir, settings.workspace_root / "wt-feature")
+    shutil.copytree(main_repo / ".git", settings.workspace_git_root / "wt-feature")
+    # Remove original host paths to prove git never falls back outside /workspace & /workspace-git.
+    shutil.rmtree(host_area)
+
+    toolset = ReadOnlyToolset(settings)
+
+    list_out = await toolset.list_workspace(repo="wt-feature")
+    assert list_out.splitlines()[0] == "[apex-eyes · repo: wt-feature · branch: feat/worktree-test]"
+
+    status_out = await toolset.git_status(repo="wt-feature")
+    assert (
+        status_out.splitlines()[0] == "[apex-eyes · repo: wt-feature · branch: feat/worktree-test]"
+    )
+    assert "src/app.py" in status_out
+
+    diff_out = await toolset.git_diff(repo="wt-feature")
+    assert diff_out.splitlines()[0] == "[apex-eyes · repo: wt-feature · branch: feat/worktree-test]"
+    assert "worktree {name}" in diff_out
+
+
+@pytest.mark.anyio
+async def test_git_status_truncated_stdout_drops_partial_line_and_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import apex_eyes.tools as tools_mod
+    from apex_eyes.workspace import GitCommandResult, GitContext, run_git_readonly
+
+    settings = _make_settings(tmp_path)
+    repo = _init_repo(settings.workspace_root / "busy", branch="main")
+    (repo / "a_safe.txt").write_text("ok\n", encoding="utf-8")
+    (repo / "b_secret.pem").write_text("key\n", encoding="utf-8")
+    # Many untracked files so real git status exceeds a small stdout cap and gets SIGKILL (-9).
+    for i in range(40):
+        (repo / f"z_untracked_{i:03d}_long_filename_padding.txt").write_text(
+            "x\n", encoding="utf-8"
+        )
+
+    real_runner = run_git_readonly
+
+    async def _capped_runner(
+        s: Settings,
+        ctx: GitContext,
+        args: list[str],
+        *,
+        timeout_seconds: float = 5.0,
+        max_stdout_bytes: int = 262_144,
+    ) -> GitCommandResult:
+        if args and args[0] == "status":
+            return await real_runner(
+                s,
+                ctx,
+                args,
+                timeout_seconds=timeout_seconds,
+                max_stdout_bytes=220,
+            )
+        return await real_runner(
+            s,
+            ctx,
+            args,
+            timeout_seconds=timeout_seconds,
+            max_stdout_bytes=max_stdout_bytes,
+        )
+
+    monkeypatch.setattr(tools_mod, "run_git_readonly", _capped_runner)
+
+    toolset = ReadOnlyToolset(settings)
+    out = await toolset.git_status(repo="busy")
+    assert out.splitlines()[0] == "[apex-eyes · repo: busy · branch: main]"
+    assert "[truncated: git status output exceeded output limit]" in out
+    assert "b_secret.pem" not in out
+    assert "initial commit" in out
+
+    # Also verify a mid-filename cut on a blocked path is dropped cleanly without leaking it.
+    async def _midline_blocked_runner(
+        s: Settings,
+        ctx: GitContext,
+        args: list[str],
+        *,
+        timeout_seconds: float = 5.0,
+        max_stdout_bytes: int = 262_144,
+    ) -> GitCommandResult:
+        if args and args[0] == "status":
+            return GitCommandResult(
+                returncode=-9,
+                stdout="# branch.head main\n? a_safe.txt\n? .env.prod\n? certs/very_sensit",
+                stderr="",
+                truncated=True,
+            )
+        return await real_runner(
+            s,
+            ctx,
+            args,
+            timeout_seconds=timeout_seconds,
+            max_stdout_bytes=max_stdout_bytes,
+        )
+
+    monkeypatch.setattr(tools_mod, "run_git_readonly", _midline_blocked_runner)
+    mid_out = await toolset.git_status(repo="busy")
+    assert "? a_safe.txt" in mid_out
+    assert ".env.prod" not in mid_out
+    assert "certs/very_sensit" not in mid_out
+    assert "[omitted 1 blocked sensitive path(s)]" in mid_out
+    assert "[truncated: git status output exceeded output limit]" in mid_out
+
+
+@pytest.mark.anyio
+async def test_git_diff_overrides_repo_noprefix_and_mnemonic_prefix(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    repo = _init_repo(settings.workspace_root / "prefixed", branch="main")
+    _git(repo, "config", "diff.noprefix", "true")
+    _git(repo, "config", "diff.mnemonicPrefix", "true")
+
+    # Mode-only change (has no --- / +++ hunk headers, relies solely on diff --git a/ b/).
+    app_file = repo / "src" / "app.py"
+    app_file.chmod(0o755)
+
+    toolset = ReadOnlyToolset(settings)
+    diff_out = await toolset.git_diff(repo="prefixed")
+    assert diff_out.splitlines()[0] == "[apex-eyes · repo: prefixed · branch: main]"
+    assert "diff --git a/src/app.py b/src/app.py" in diff_out
+    assert "new mode 100755" in diff_out
+    assert "blocked sensitive path" not in diff_out
+
+
+@pytest.mark.anyio
+async def test_streamable_http_tools_call_returns_plain_text_with_stamp(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    _init_repo(settings.workspace_root / "api-repo", branch="main")
+
+    store = OAuthStore(settings.db_path)
+    created = store.create_client("Client", ["https://client.example/cb"])
+    access_token, _ = store.issue_token(
+        token_type="access",
+        client_id=created.client.client_id,
+        ttl_seconds=3600,
+    )
+    app = create_app(settings, store=store)
+    mcp_headers = {
+        "Authorization": f"Bearer {access_token}",
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+    }
+
+    try:
+        async with (
+            _run_lifespan(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url=settings.public_origin,
+            ) as http,
+        ):
+            init_resp = await http.post(
+                "/mcp",
+                headers=mcp_headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": {"name": "test-client", "version": "1.0.0"},
+                    },
+                },
+            )
+            assert init_resp.status_code == 200
+            session_id = init_resp.headers["mcp-session-id"]
+            session_headers = {**mcp_headers, "mcp-session-id": session_id}
+
+            await http.post(
+                "/mcp",
+                headers=session_headers,
+                json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+            )
+
+            call_resp = await http.post(
+                "/mcp",
+                headers=session_headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "read_file", "arguments": {"path": "README.md"}},
+                },
+            )
+            assert call_resp.status_code == 200
+            payload = _parse_mcp_response(call_resp)
+            result = payload["result"]
+            assert result.get("isError", False) is False
+            assert "structuredContent" not in result
+            text = result["content"][0]["text"]
+            assert text.splitlines()[0] == "[apex-eyes · repo: api-repo · branch: main]"
+            assert "1: # Demo Repo" in text
+
+            # Blocked path over HTTP returns MCP tool error without crashing the server.
+            err_resp = await http.post(
+                "/mcp",
+                headers=session_headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "read_file", "arguments": {"path": ".git/config"}},
+                },
+            )
+            assert err_resp.status_code == 200
+            err_payload = _parse_mcp_response(err_resp)
+            assert err_payload["result"]["isError"] is True
+    finally:
+        store.close()

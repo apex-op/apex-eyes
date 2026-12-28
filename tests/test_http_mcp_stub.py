@@ -85,16 +85,28 @@ def test_settings_rejects_non_loopback_and_invalid_values() -> None:
         Settings(public_origin="https://apex-eyes.example/")
     with pytest.raises(ValueError, match="wildcards"):
         Settings(allowed_hosts=frozenset({"*.example"}))
+    with pytest.raises(ValueError, match="rg_bin"):
+        Settings(rg_bin="   ")
+    with pytest.raises(ValueError, match="git_bin"):
+        Settings(git_bin="")
 
     env_settings = Settings.from_env(
         {
             "APEX_EYES_HOST": "127.0.0.1",
             "APEX_EYES_PORT": "8788",
             "APEX_EYES_PUBLIC_ORIGIN": "https://apex-eyes.example",
+            "APEX_EYES_WORKSPACE_ROOT": "/workspace-test",
+            "APEX_EYES_WORKSPACE_GIT_ROOT": "/workspace-git-test",
+            "APEX_EYES_RG_BIN": "/usr/bin/rg",
+            "APEX_EYES_GIT_BIN": "/usr/bin/git",
         }
     )
     assert "apex-eyes.example" in env_settings.allowed_hosts
     assert "127.0.0.1:8788" in env_settings.allowed_hosts
+    assert env_settings.workspace_root == Path("/workspace-test")
+    assert env_settings.workspace_git_root == Path("/workspace-git-test")
+    assert env_settings.rg_bin == "/usr/bin/rg"
+    assert env_settings.git_bin == "/usr/bin/git"
 
 
 @pytest.mark.anyio
@@ -199,7 +211,23 @@ async def test_concurrency_cap_returns_503_when_saturated(tmp_path: Path) -> Non
     release = asyncio.Event()
 
     async def slow_inner(scope: Scope, receive: Receive, send: Send) -> None:
-        _ = (scope, receive)
+        _ = receive
+        if scope.get("method") == "POST" and scope.get("path") == "/shutdown":
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 200,
+                    "headers": [(b"content-type", b"application/json")],
+                }
+            )
+            await send(
+                {
+                    "type": "http.response.body",
+                    "body": b'{"status":"shutting_down"}',
+                    "more_body": False,
+                }
+            )
+            return
         entered.set()
         await release.wait()
         await send(
@@ -229,6 +257,11 @@ async def test_concurrency_cap_returns_503_when_saturated(tmp_path: Path) -> Non
 
         second_resp = await http.get("/slow")
         assert second_resp.status_code == 503
+
+        # Emergency kill switch (POST /shutdown) bypasses the shared concurrency cap.
+        shutdown_resp = await http.post("/shutdown")
+        assert shutdown_resp.status_code == 200
+        assert shutdown_resp.json() == {"status": "shutting_down"}
 
         release.set()
         first_resp = await first_task
@@ -333,7 +366,20 @@ async def test_token_isolation_shutdown_and_mcp_streamable_http_stub(tmp_path: P
             )
             assert list_resp.status_code == 200
             list_payload = _parse_mcp_response(list_resp)
-            assert list_payload["result"]["tools"] == []
+            tools = list_payload["result"]["tools"]
+            assert [tool["name"] for tool in tools] == [
+                "list_workspace",
+                "read_file",
+                "search_code",
+                "git_status",
+                "git_diff",
+            ]
+            for tool in tools:
+                annotations = tool["annotations"]
+                assert annotations["readOnlyHint"] is True
+                assert annotations["destructiveHint"] is False
+                assert annotations["idempotentHint"] is True
+                assert annotations["openWorldHint"] is False
 
             # Access and refresh tokens strictly rejected on POST /shutdown (403).
             for wrong_token in (access_token, refresh_token):

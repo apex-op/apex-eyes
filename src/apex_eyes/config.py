@@ -81,6 +81,10 @@ class Settings:
     auth_code_idempotency_seconds: int = 5
     pairing_max_failures: int = 5
     pairing_lockout_seconds: int = 900
+    workspace_root: Path = Path("/workspace")
+    workspace_git_root: Path = Path("/workspace-git")
+    rg_bin: str = "/usr/bin/rg"
+    git_bin: str = "/usr/bin/git"
     csrf_secret: bytes = field(
         default_factory=lambda: secrets.token_bytes(32),
         repr=False,
@@ -113,6 +117,14 @@ class Settings:
                 raise ValueError(f"{attr} must be positive")
         if len(self.csrf_secret) < 16:
             raise ValueError("csrf_secret must be at least 16 bytes")
+        if not self.rg_bin.strip():
+            raise ValueError("rg_bin must be a non-empty path")
+        if not self.git_bin.strip():
+            raise ValueError("git_bin must be a non-empty path")
+        if not str(self.workspace_root).strip():
+            raise ValueError("workspace_root must be non-empty")
+        if not str(self.workspace_git_root).strip():
+            raise ValueError("workspace_git_root must be non-empty")
 
         if not self.allowed_hosts:
             derived = _derive_allowed_hosts(self.public_origin, self.port)
@@ -156,4 +168,8 @@ class Settings:
             max_concurrent_requests=_parse_int_env(
                 source, "APEX_EYES_MAX_CONCURRENT_REQUESTS", DEFAULT_MAX_CONCURRENT_REQUESTS
             ),
+            workspace_root=Path(source.get("APEX_EYES_WORKSPACE_ROOT", "/workspace")),
+            workspace_git_root=Path(source.get("APEX_EYES_WORKSPACE_GIT_ROOT", "/workspace-git")),
+            rg_bin=source.get("APEX_EYES_RG_BIN", "/usr/bin/rg").strip(),
+            git_bin=source.get("APEX_EYES_GIT_BIN", "/usr/bin/git").strip(),
         )
