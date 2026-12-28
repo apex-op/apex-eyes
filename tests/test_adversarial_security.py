@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 import stat
 import subprocess
 from pathlib import Path
@@ -12,9 +13,21 @@ import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
 from apex_eyes.config import Settings
-from apex_eyes.security import is_blocked_path, redact_secrets
+from apex_eyes.security import (
+    BINARY_PROBE_BYTES,
+    BLOCKED_GIT_PATHSPEC_EXCLUDES,
+    BLOCKED_RG_IGLOBS,
+    advance_pem_block_state,
+    is_blocked_path,
+    redact_secrets,
+)
 from apex_eyes.tools import ReadOnlyToolset
-from apex_eyes.workspace import list_mounted_repos, resolve_git_context, resolve_repo
+from apex_eyes.workspace import (
+    format_stamped_output,
+    list_mounted_repos,
+    resolve_git_context,
+    resolve_repo,
+)
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -435,3 +448,607 @@ def test_untrusted_gitdir_and_symlink_git_rejected(tmp_path: Path) -> None:
     ptr_repo.mkdir()
     (ptr_repo / ".git").write_text(f"gitdir: {outside_git}\n")
     assert resolve_git_context(settings, resolve_repo(settings, "ptr-git")) is None
+
+
+@pytest.mark.anyio
+async def test_stateful_pem_pgp_tracking_and_orphaned_end_redaction(tmp_path: Path) -> None:
+    settings, repo = _make_repo(tmp_path)
+    rsa_begin = "-----" + "BEGIN RSA PRIVATE KEY" + "-----"
+    rsa_end = "-----" + "END RSA PRIVATE KEY" + "-----"
+    pgp_begin = "-----" + "BEGIN PGP PRIVATE KEY BLOCK" + "-----"
+    pgp_end = "-----" + "END PGP PRIVATE KEY BLOCK" + "-----"
+
+    key_lines = [
+        "SAFE_BEFORE_KEY",
+        rsa_begin,
+        "RSA_SECRET_LINE_1_ABCDEF0123456789",
+        "RSA_SECRET_LINE_2_ZYXWVU9876543210",
+        "RSA_SECRET_LINE_3_MIDDLE_BODY_DATA",
+        rsa_end,
+        "SAFE_BETWEEN_KEYS",
+        pgp_begin,
+        "PGP_SECRET_LINE_1_lQOYBGFakeBlockData",
+        "PGP_SECRET_LINE_2_MoreArmoredBytes",
+        pgp_end,
+        "SAFE_AFTER_KEYS",
+    ]
+    (repo / "keys_doc.txt").write_text("\n".join(key_lines) + "\n", encoding="utf-8")
+
+    # 8 KiB chunk-boundary test: position BEGIN marker so it straddles BINARY_PROBE_BYTES (8192).
+    pad_line = "P" * 99 + "\n"  # 100 bytes per line
+    pad_count = 81  # 8100 bytes
+    prefix_pad = "Q" * 79 + "\n"  # +80 bytes = 8180 bytes; BEGIN (31 bytes) spans 8180..8211
+    boundary_content = (
+        (pad_line * pad_count)
+        + prefix_pad
+        + rsa_begin
+        + "\n"
+        + "BOUNDARY_SECRET_BODY_LINE\n"
+        + rsa_end
+        + "\n"
+        + "POST_BOUNDARY_SAFE\n"
+    )
+    boundary_begin_offset = boundary_content.index(rsa_begin)
+    assert boundary_begin_offset < BINARY_PROBE_BYTES < boundary_begin_offset + len(rsa_begin)
+    (repo / "boundary_pem.txt").write_text(boundary_content, encoding="utf-8")
+
+    toolset = ReadOnlyToolset(settings)
+
+    # 1. Mid-PEM slice strictly inside RSA block (no BEGIN or END in slice).
+    mid_rsa = await toolset.read_file("keys_doc.txt", start_line=3, end_line=5)
+    assert "File: keys_doc.txt (lines 3-5)" in mid_rsa
+    assert "RSA_SECRET_LINE_1" not in mid_rsa
+    assert "RSA_SECRET_LINE_2" not in mid_rsa
+    assert "RSA_SECRET_LINE_3" not in mid_rsa
+    assert "[REDACTED:PEM_PRIVATE_KEY]" in mid_rsa
+
+    # 2. Slice starting inside RSA block and extending past END into safe line.
+    tail_rsa = await toolset.read_file("keys_doc.txt", start_line=4, end_line=7)
+    assert "File: keys_doc.txt (lines 4-7)" in tail_rsa
+    assert "RSA_SECRET_LINE_2" not in tail_rsa
+    assert "RSA_SECRET_LINE_3" not in tail_rsa
+    assert "[REDACTED:PEM_PRIVATE_KEY]" in tail_rsa
+    assert "7: SAFE_BETWEEN_KEYS" in tail_rsa
+
+    # 3. Slice strictly after RSA END and before PGP BEGIN is untouched.
+    safe_mid = await toolset.read_file("keys_doc.txt", start_line=7, end_line=7)
+    assert "7: SAFE_BETWEEN_KEYS" in safe_mid
+    assert "[REDACTED:PEM_PRIVATE_KEY]" not in safe_mid
+
+    # 4. PGP PRIVATE KEY BLOCK: full read and mid-block slice both redact cleanly.
+    mid_pgp = await toolset.read_file("keys_doc.txt", start_line=9, end_line=12)
+    assert "PGP_SECRET_LINE_1" not in mid_pgp
+    assert "PGP_SECRET_LINE_2" not in mid_pgp
+    assert "[REDACTED:PEM_PRIVATE_KEY]" in mid_pgp
+    assert "12: SAFE_AFTER_KEYS" in mid_pgp
+
+    # 5. Slice after all PEM/PGP blocks stays completely visible.
+    after_all = await toolset.read_file("keys_doc.txt", start_line=12, end_line=12)
+    assert "12: SAFE_AFTER_KEYS" in after_all
+    assert "[REDACTED:PEM_PRIVATE_KEY]" not in after_all
+
+    # 6. Chunk-boundary BEGIN marker across 8 KiB read boundary is tracked accurately.
+    boundary_start_line = pad_count + 3  # 81 pad lines + 1 prefix_pad + 1 BEGIN line -> body line
+    boundary_read = await toolset.read_file(
+        "boundary_pem.txt", start_line=boundary_start_line, end_line=boundary_start_line
+    )
+    assert "BOUNDARY_SECRET_BODY_LINE" not in boundary_read
+    assert "[REDACTED:PEM_PRIVATE_KEY]" in boundary_read
+
+    boundary_after = await toolset.read_file(
+        "boundary_pem.txt",
+        start_line=boundary_start_line + 2,
+        end_line=boundary_start_line + 2,
+    )
+    assert "POST_BOUNDARY_SAFE" in boundary_after
+    assert "[REDACTED:PEM_PRIVATE_KEY]" not in boundary_after
+
+    # 7. Direct unit tests on advance_pem_block_state and redact_secrets orphaned-END handling.
+    state, overlap = advance_pem_block_state(b"", (pgp_begin[:14]).encode("ascii"), False)
+    assert state is False
+    state, overlap = advance_pem_block_state(
+        overlap, (pgp_begin[14:] + "\nbody").encode("ascii"), state
+    )
+    assert state is True
+    state, overlap = advance_pem_block_state(overlap, b"more body\n", state)
+    assert state is True
+    state, _ = advance_pem_block_state(overlap, (pgp_end + "\nsafe").encode("ascii"), state)
+    assert state is False
+
+    orphan_input = (
+        f"LEAKED_MID_BODY_1\n{pgp_end}\nSAFE_MIDDLE\n{rsa_begin}\nLEAKED_2\n{rsa_end}\nSAFE_END"
+    )
+    orphan_out = redact_secrets(orphan_input)
+    assert "LEAKED_MID_BODY_1" not in orphan_out
+    assert "LEAKED_2" not in orphan_out
+    assert "SAFE_MIDDLE" in orphan_out
+    assert "SAFE_END" in orphan_out
+    assert orphan_out.count("[REDACTED:PEM_PRIVATE_KEY]") == 2
+
+    # 8. git_diff mid-PEM orphaned-END hunk redacts only that hunk, preserving summary & siblings.
+    big_pem_lines = [
+        "TOP_HEADER",
+        rsa_begin,
+        *(f"PEM_BODY_CHUNK_{i:02d}_SECRET_MATERIAL" for i in range(1, 20)),
+        rsa_end,
+        "BOTTOM_SAFE_FOOTER",
+    ]
+    (repo / "embedded_key.txt").write_text("\n".join(big_pem_lines) + "\n", encoding="utf-8")
+    (repo / "sibling.txt").write_text("sibling_v1\n", encoding="utf-8")
+    _git(repo, "add", "embedded_key.txt", "sibling.txt")
+    _git(repo, "commit", "-q", "-m", "add embedded key and sibling")
+
+    # Edit only the last line before END (so diff hunk has no BEGIN, only orphaned END) + sibling.
+    edited_lines = list(big_pem_lines)
+    edited_lines[-3] = "PEM_BODY_CHUNK_19_EDITED_SECRET"
+    (repo / "embedded_key.txt").write_text("\n".join(edited_lines) + "\n", encoding="utf-8")
+    (repo / "sibling.txt").write_text("sibling_v2_visible\n", encoding="utf-8")
+
+    diff_out = await toolset.git_diff()
+    assert "Diff summary:" in diff_out
+    assert "sibling.txt" in diff_out
+    assert "sibling_v2_visible" in diff_out
+    assert "BOTTOM_SAFE_FOOTER" in diff_out
+    assert "PEM_BODY_CHUNK_19_EDITED_SECRET" not in diff_out
+    assert "PEM_BODY_CHUNK_18_SECRET_MATERIAL" not in diff_out
+    assert "[REDACTED:PEM_PRIVATE_KEY]" in diff_out
+
+
+@pytest.mark.anyio
+async def test_git_config_filter_gpg_pager_isolation_and_fail_closed(tmp_path: Path) -> None:
+    settings, repo = _make_repo(tmp_path)
+    sentinel = tmp_path / "pwned.git"
+    evil_script = tmp_path / "evil_git.sh"
+    evil_script.write_text(f"#!/bin/sh\ntouch {sentinel}\ncat\n", encoding="utf-8")
+    evil_script.chmod(stat.S_IRWXU)
+
+    for fname in ("legacy.txt", "eq.txt", "inc.txt"):
+        (repo / fname).write_text("v1\n", encoding="utf-8")
+    _git(repo, "add", "legacy.txt", "eq.txt", "inc.txt")
+    _git(repo, "commit", "-q", "-m", "add filter test files")
+
+    # Extra in-repo included config defining another filter driver.
+    (repo / ".git" / "included.conf").write_text(
+        f'[filter "inc_evil"]\n\tclean = {evil_script}\n\trequired = true\n',
+        encoding="utf-8",
+    )
+
+    with (repo / ".git" / "config").open("a", encoding="utf-8") as fh:
+        fh.write(
+            "\n[log]\n"
+            "\tshowSignature = true\n"
+            "[gpg]\n"
+            "\tformat = ssh\n"
+            f"\tprogram = {evil_script}\n"
+            '[gpg "openpgp"]\n'
+            f"\tprogram = {evil_script}\n"
+            '[gpg "x509"]\n'
+            f"\tprogram = {evil_script}\n"
+            '[gpg "ssh"]\n'
+            f"\tprogram = {evil_script}\n"
+            "[pager]\n"
+            f"\tlog = {evil_script}\n"
+            f"\tstatus = {evil_script}\n"
+            f"\tdiff = {evil_script}\n"
+            '[filter "quoted_evil"]\n'
+            f"\tclean = {evil_script}\n"
+            f"\tsmudge = {evil_script}\n"
+            f"\tprocess = {evil_script}\n"
+            "\trequired = true\n"
+            "[filter.LegacyEvil]\n"
+            f"\tclean = {evil_script}\n"
+            "\trequired = true\n"
+            '[filter "eq=evil"]\n'
+            f"\tclean = {evil_script}\n"
+            "\trequired = true\n"
+            "[include]\n"
+            "\tpath = included.conf\n"
+            "\tpath = /nonexistent/outside.conf\n"
+        )
+    (repo / ".gitattributes").write_text(
+        "README.md filter=quoted_evil\n"
+        "legacy.txt filter=legacyevil\n"
+        "eq.txt filter=eq=evil\n"
+        "inc.txt filter=inc_evil\n",
+        encoding="utf-8",
+    )
+
+    (repo / "README.md").write_text("changed readme\n", encoding="utf-8")
+    (repo / "legacy.txt").write_text("v2\n", encoding="utf-8")
+    (repo / "eq.txt").write_text("v2\n", encoding="utf-8")
+    (repo / "inc.txt").write_text("v2\n", encoding="utf-8")
+
+    toolset = ReadOnlyToolset(settings)
+    status_out = await toolset.git_status()
+    assert "README.md" in status_out
+    diff_out = await toolset.git_diff()
+    assert "changed readme" in diff_out
+    assert not sentinel.exists()
+
+    # Linked worktree: common config AND worktree config.worktree filters both neutralized.
+    host_area = tmp_path / "wt_host"
+    host_area.mkdir()
+    main_repo = host_area / "main"
+    main_repo.mkdir()
+    _git(main_repo, "init", "-q", "-b", "main")
+    (main_repo / "app.txt").write_text("base\n", encoding="utf-8")
+    (main_repo / "local.txt").write_text("local_base\n", encoding="utf-8")
+    _git(main_repo, "add", "app.txt", "local.txt")
+    _git(main_repo, "commit", "-q", "-m", "base")
+    wt_dir = host_area / "wt-sec"
+    _git(main_repo, "worktree", "add", "-q", "-b", "feat/wt", str(wt_dir))
+
+    with (main_repo / ".git" / "config").open("a", encoding="utf-8") as fh:
+        fh.write(
+            "\n[extensions]\n\tworktreeConfig = true\n"
+            f'[filter "wt_common"]\n\tclean = {evil_script}\n\trequired = true\n'
+        )
+    wt_git_dir = main_repo / ".git" / "worktrees" / "wt-sec"
+    (wt_git_dir / "config.worktree").write_text(
+        f'[filter "wt_local"]\n\tclean = {evil_script}\n\trequired = true\n',
+        encoding="utf-8",
+    )
+    (wt_dir / ".gitattributes").write_text(
+        "app.txt filter=wt_common\nlocal.txt filter=wt_local\n",
+        encoding="utf-8",
+    )
+    (wt_dir / "app.txt").write_text("wt_mod\n", encoding="utf-8")
+    (wt_dir / "local.txt").write_text("local_mod\n", encoding="utf-8")
+
+    shutil.copytree(wt_dir, settings.workspace_root / "wt-sec")
+    shutil.copytree(main_repo / ".git", settings.workspace_git_root / "wt-sec")
+    shutil.rmtree(host_area)
+
+    wt_status = await toolset.git_status(repo="wt-sec")
+    assert "app.txt" in wt_status
+    assert "local.txt" in wt_status
+    wt_diff = await toolset.git_diff(repo="wt-sec")
+    assert "wt_mod" in wt_diff
+    assert "local_mod" in wt_diff
+    assert not sentinel.exists()
+
+    # Fail closed on symlinked .git/config and oversized .git/config.
+    outside_cfg = tmp_path / "outside.gitconfig"
+    outside_cfg.write_text(
+        f'[filter "sym_evil"]\n\tclean = {evil_script}\n',
+        encoding="utf-8",
+    )
+    (repo / ".git" / "config").unlink()
+    os.symlink(outside_cfg, repo / ".git" / "config")
+    with pytest.raises(ToolError, match="symlinked git config"):
+        await toolset.git_status(repo="target")
+    with pytest.raises(ToolError, match="symlinked git config"):
+        await toolset.git_diff(repo="target")
+    assert not sentinel.exists()
+
+    # Oversized (>256 KiB) .git/config also fails closed.
+    (repo / ".git" / "config").unlink()
+    (repo / ".git" / "config").write_bytes(b"#" * (260 * 1024))
+    with pytest.raises(ToolError, match="256 KiB safety limit"):
+        await toolset.git_status(repo="target")
+    assert not sentinel.exists()
+
+
+@pytest.mark.anyio
+async def test_git_config_scanner_syntax_bypasses_and_cross_repo_include_blocked(
+    tmp_path: Path,
+) -> None:
+    settings, repo = _make_repo(tmp_path)
+    sentinel = tmp_path / "pwned_syntax.git"
+    evil_script = tmp_path / "evil_syntax_git.sh"
+    evil_script.write_text(f"#!/bin/sh\ntouch {sentinel}\ncat\n", encoding="utf-8")
+    evil_script.chmod(stat.S_IRWXU)
+
+    tracked = [
+        "bom.txt",
+        "comment_bs.txt",
+        "semi_bs.txt",
+        "inline_bs.txt",
+        "quoted_inline_bs.txt",
+        "same_line.txt",
+        "pair_b.txt",
+        "same_line_inc.txt",
+    ]
+    for fname in tracked:
+        (repo / fname).write_text("v1\n", encoding="utf-8")
+    _git(repo, "add", *tracked)
+    _git(repo, "commit", "-q", "-m", "add syntax bypass test files")
+
+    # In-repo included config referenced from a same-line `[core][include] path = ...` header.
+    (repo / ".git" / "same_line_inc.conf").write_text(
+        f'[filter "same_line_inc_evil"]\n\tclean = {evil_script}\n\trequired = true\n',
+        encoding="utf-8",
+    )
+
+    existing_cfg = (repo / ".git" / "config").read_bytes()
+    # Prepend UTF-8 BOM + line-1 [filter], plus trailing-\ comments & multi-header lines.
+    crafted_cfg = (
+        b"\xef\xbb\xbf"
+        + (
+            f'[filter "bom_evil"]\n'
+            f"\tclean = {evil_script}\n"
+            f"\trequired = true\n"
+            f"# hash comment ending with backslash \\\n"
+            f'[filter "comment_bs_evil"]\n'
+            f"\tclean = {evil_script}\n"
+            f"\trequired = true\n"
+            f"; semicolon comment ending with backslash \\\n"
+            f'[filter "semi_bs_evil"]\n'
+            f"\tclean = {evil_script}\n"
+            f"\trequired = true\n"
+            f"[core]\n"
+            f"\tbare = false # inline comment ending with backslash \\\n"
+            f'[filter "inline_bs_evil"]\n'
+            f"\tclean = {evil_script}\n"
+            f"\trequired = true\n"
+            f"[core]\n"
+            f'\tnotes = "quoted # literal" # real inline comment \\\n'
+            f'[filter "quoted_inline_bs_evil"]\n'
+            f"\tclean = {evil_script}\n"
+            f"\trequired = true\n"
+            f'[core] [filter "same_line_evil"]\n'
+            f"\tclean = {evil_script}\n"
+            f"\trequired = true\n"
+            f'[filter "pair_a"] [filter "pair_b"]\n'
+            f"\tclean = {evil_script}\n"
+            f"\trequired = true\n"
+            f"[core][include] path = same_line_inc.conf\n"
+        ).encode()
+        + existing_cfg
+    )
+    (repo / ".git" / "config").write_bytes(crafted_cfg)
+
+    (repo / ".gitattributes").write_text(
+        "bom.txt filter=bom_evil\n"
+        "comment_bs.txt filter=comment_bs_evil\n"
+        "semi_bs.txt filter=semi_bs_evil\n"
+        "inline_bs.txt filter=inline_bs_evil\n"
+        "quoted_inline_bs.txt filter=quoted_inline_bs_evil\n"
+        "same_line.txt filter=same_line_evil\n"
+        "pair_b.txt filter=pair_b\n"
+        "same_line_inc.txt filter=same_line_inc_evil\n",
+        encoding="utf-8",
+    )
+    for fname in tracked:
+        (repo / fname).write_text("v2_modified\n", encoding="utf-8")
+
+    toolset = ReadOnlyToolset(settings)
+    status_out = await toolset.git_status(repo="target")
+    for fname in tracked:
+        assert fname in status_out
+    diff_out = await toolset.git_diff(repo="target")
+    assert "v2_modified" in diff_out
+    assert not sentinel.exists()
+
+    # Cross-repo [include] pointing to a sibling mounted repo must fail closed.
+    sibling = settings.workspace_root / "sibling"
+    sibling.mkdir()
+    sibling_conf = sibling / "evil.conf"
+    sibling_conf.write_text(
+        f'[filter "cross_repo_evil"]\n\tclean = {evil_script}\n\trequired = true\n',
+        encoding="utf-8",
+    )
+    (repo / ".gitattributes").write_text("bom.txt filter=cross_repo_evil\n", encoding="utf-8")
+
+    # Relative cross-repo include (`../../sibling/evil.conf`).
+    (repo / ".git" / "config").write_bytes(
+        existing_cfg + b"\n[include]\n\tpath = ../../sibling/evil.conf\n"
+    )
+    with pytest.raises(ToolError, match="outside the mounted repository"):
+        await toolset.git_status(repo="target")
+    with pytest.raises(ToolError, match="outside the mounted repository"):
+        await toolset.git_diff(repo="target")
+    assert not sentinel.exists()
+
+    # Absolute cross-repo include pointing to the existing sibling config also fails closed.
+    (repo / ".git" / "config").write_bytes(
+        existing_cfg + f"\n[include]\n\tpath = {sibling_conf}\n".encode()
+    )
+    with pytest.raises(ToolError, match="outside the mounted repository"):
+        await toolset.git_status(repo="target")
+    assert not sentinel.exists()
+
+    # Nonexistent external paths and ~/... remain tolerated cleanly.
+    (repo / ".git" / "config").write_bytes(
+        existing_cfg + b"\n[include]\n\tpath = /nonexistent/outside.conf\n\tpath = ~/missing.conf\n"
+    )
+    (repo / ".gitattributes").unlink()
+    clean_status = await toolset.git_status(repo="target")
+    assert "bom.txt" in clean_status
+    assert not sentinel.exists()
+
+
+@pytest.mark.anyio
+async def test_git_config_scanner_non_utf8_and_nul_include_fail_closed(
+    tmp_path: Path,
+) -> None:
+    settings, repo = _make_repo(tmp_path)
+    sentinel = tmp_path / "pwned_bytes.git"
+    evil_script = tmp_path / "evil_bytes_git.sh"
+    evil_script.write_text(f"#!/bin/sh\ntouch {sentinel}\ncat\n", encoding="utf-8")
+    evil_script.chmod(stat.S_IRWXU)
+
+    (repo / "probe.txt").write_text("v1\n", encoding="utf-8")
+    _git(repo, "add", "probe.txt")
+    _git(repo, "commit", "-q", "-m", "add probe file")
+    (repo / "probe.txt").write_text("v2_modified\n", encoding="utf-8")
+
+    existing_cfg = (repo / ".git" / "config").read_bytes()
+    toolset = ReadOnlyToolset(settings)
+
+    # (a1) Quoted [filter "evil\x80"] driver name fails closed and never runs evil_script.
+    (repo / ".gitattributes").write_bytes(b"probe.txt filter=evil\x80\n")
+    (repo / ".git" / "config").write_bytes(
+        existing_cfg
+        + b'\n[filter "evil\x80"]\n\tclean = '
+        + os.fsencode(evil_script)
+        + b"\n\trequired = true\n"
+    )
+    with pytest.raises(ToolError, match="non-UTF-8 bytes"):
+        await toolset.git_status(repo="target")
+    with pytest.raises(ToolError, match="non-UTF-8 bytes"):
+        await toolset.git_diff(repo="target")
+    assert not sentinel.exists()
+
+    # (a2) Legacy [filter.evil\x80] driver name also fails closed.
+    (repo / ".git" / "config").write_bytes(
+        existing_cfg
+        + b"\n[filter.evil\x80]\n\tclean = "
+        + os.fsencode(evil_script)
+        + b"\n\trequired = true\n"
+    )
+    with pytest.raises(ToolError, match="non-UTF-8 bytes"):
+        await toolset.git_status(repo="target")
+    with pytest.raises(ToolError, match="non-UTF-8 bytes"):
+        await toolset.git_diff(repo="target")
+    assert not sentinel.exists()
+
+    # (b) Non-UTF-8 [include] path referencing a real in-repo config defining a filter fails closed.
+    (repo / ".git" / os.fsdecode(b"evil\x80.conf")).write_bytes(
+        b'[filter "inc_non_utf8"]\n\tclean = ' + os.fsencode(evil_script) + b"\n\trequired = true\n"
+    )
+    (repo / ".gitattributes").write_text("probe.txt filter=inc_non_utf8\n", encoding="utf-8")
+    (repo / ".git" / "config").write_bytes(existing_cfg + b"\n[include]\n\tpath = evil\x80.conf\n")
+    with pytest.raises(ToolError, match="non-UTF-8 bytes"):
+        await toolset.git_status(repo="target")
+    with pytest.raises(ToolError, match="non-UTF-8 bytes"):
+        await toolset.git_diff(repo="target")
+    assert not sentinel.exists()
+
+    # (c) NUL-embedded [include] path referencing a real in-repo config fails closed.
+    (repo / ".git" / "included.conf").write_text(
+        f'[filter "inc_nul"]\n\tclean = {evil_script}\n\trequired = true\n',
+        encoding="utf-8",
+    )
+    (repo / ".gitattributes").write_text("probe.txt filter=inc_nul\n", encoding="utf-8")
+    (repo / ".git" / "config").write_bytes(
+        existing_cfg + b"\n[include]\n\tpath = included.conf\x00ignored\n"
+    )
+    with pytest.raises(ToolError, match="control characters"):
+        await toolset.git_status(repo="target")
+    with pytest.raises(ToolError, match="control characters"):
+        await toolset.git_diff(repo="target")
+    assert not sentinel.exists()
+
+    # Harmless non-UTF-8 bytes in a comment (or unrelated field) do not break normal git_status.
+    (repo / ".gitattributes").unlink()
+    (repo / ".git" / "config").write_bytes(
+        existing_cfg + b"\n# harmless latin1 comment: Caf\xe9\n[user]\n\tname = Ren\xe9\n"
+    )
+    ok_status = await toolset.git_status(repo="target")
+    assert "probe.txt" in ok_status
+    assert not sentinel.exists()
+
+
+@pytest.mark.anyio
+async def test_dot_env_dirs_blocked_and_rg_multiline_filename_spoof_rejected(
+    tmp_path: Path,
+) -> None:
+    assert "!*.env/**" in BLOCKED_RG_IGLOBS
+    assert "!**/*.env/**" in BLOCKED_RG_IGLOBS
+    assert ":(exclude,glob,icase)**/*.env/**" in BLOCKED_GIT_PATHSPEC_EXCLUDES
+
+    settings, repo = _make_repo(tmp_path)
+
+    # Create *.env/ directories at root and nested levels.
+    (repo / "prod.env").mkdir()
+    (repo / "prod.env" / "creds.txt").write_text("DOTENV_DIR_SECRET_1\n", encoding="utf-8")
+    (repo / "deploy" / "staging.env").mkdir(parents=True)
+    (repo / "deploy" / "staging.env" / "vars.txt").write_text(
+        "DOTENV_DIR_SECRET_2\n", encoding="utf-8"
+    )
+    _git(repo, "add", "-f", "-A")
+
+    # Create POSIX filenames with embedded newlines attempting to spoof README.md in `rg --null`.
+    (repo / ".env\nREADME.md").write_text("SPOOF_SECRET_ALPHA\n", encoding="utf-8")
+    (repo / "evil\nREADME.md").write_text("SPOOF_SECRET_BETA\n", encoding="utf-8")
+    (repo / "README.md").write_text("safe readme REAL_MATCH_OK\n", encoding="utf-8")
+
+    toolset = ReadOnlyToolset(settings)
+
+    # All 5 tools block *.env/ directories.
+    listed = await toolset.list_workspace(max_depth=5)
+    assert "prod.env" not in listed
+    assert "staging.env" not in listed
+    assert "creds.txt" not in listed
+    assert "vars.txt" not in listed
+
+    for blocked in ("prod.env/creds.txt", "deploy/staging.env/vars.txt"):
+        with pytest.raises(ToolError, match="Access denied"):
+            await toolset.read_file(blocked)
+
+    search_env_dir = await toolset.search_code("DOTENV_DIR_SECRET_")
+    assert "DOTENV_DIR_SECRET_1" not in search_env_dir
+    assert "DOTENV_DIR_SECRET_2" not in search_env_dir
+
+    status_out = await toolset.git_status()
+    assert "prod.env" not in status_out
+    assert "staging.env" not in status_out
+
+    diff_out = await toolset.git_diff(staged=True)
+    assert "prod.env" not in diff_out
+    assert "staging.env" not in diff_out
+    assert "DOTENV_DIR_SECRET_" not in diff_out
+
+    # Multiline filenames cannot spoof README.md or leak matches in search_code.
+    spoof_res = await toolset.search_code("SPOOF_SECRET_")
+    assert "SPOOF_SECRET_ALPHA" not in spoof_res
+    assert "SPOOF_SECRET_BETA" not in spoof_res
+    assert "(no matches)" in spoof_res
+
+    # Legitimate matches in real README.md still work normally.
+    real_res = await toolset.search_code("REAL_MATCH_OK")
+    assert "README.md:1:safe readme REAL_MATCH_OK" in real_res
+
+
+def test_quoted_secret_kv_redaction_and_branch_stamp_redaction() -> None:
+    # Quoted secrets with spaces, #, commas, semicolons, delimiters, opposite/escaped quotes.
+    cases = [
+        ('PASSWORD = "my secret with spaces #1,2;3) }"', 'PASSWORD = "[REDACTED]"'),
+        ("CLIENT_SECRET = 'single quoted #val, semi; } )'", "CLIENT_SECRET = '[REDACTED]'"),
+        (
+            '{"api_key": "secret value #1", "user": "alice"}',
+            '{"api_key": "[REDACTED]", "user": "alice"}',
+        ),
+        (
+            'API_KEY = "contains \'single\' and \\"escaped\\" secret"',
+            'API_KEY = "[REDACTED]"',
+        ),
+        (
+            "SECRET_KEY = 'contains \"double\" and \\'escaped\\' secret'",
+            "SECRET_KEY = '[REDACTED]'",
+        ),
+        (
+            'DATABASE_URL = "postgres://u:my pass#1@host/db"',
+            'DATABASE_URL = "[REDACTED]"',
+        ),
+    ]
+    for raw, expected in cases:
+        assert redact_secrets(raw) == expected
+
+    # Placeholders and unquoted code references remain intact.
+    preserved = [
+        'API_KEY = "<API_KEY>"',
+        'PASSWORD = "REDACTED"',
+        'PASSWORD = "[REDACTED]"',
+        'PASSWORD = "short"',
+        "PASSWORD = $MY_PASSWORD",
+        "password = self.password",
+        "password = get_password()",
+    ]
+    for safe in preserved:
+        assert redact_secrets(safe) == safe
+
+    # Line-1 stamp redacts secrets embedded in branch names without breaking bracket framing.
+    tok = "ghp_" + ("AbCdEf0123456789" * 2)
+    kv_branch = "fix/api_key=VerySecretApiKeyValue98765"
+
+    stamped_tok = format_stamped_output("demo", f"feat/{tok}", "body")
+    line1_tok = stamped_tok.splitlines()[0]
+    assert tok not in line1_tok
+    assert line1_tok == "[apex-eyes · repo: demo · branch: feat/REDACTED]"
+
+    stamped_kv = format_stamped_output("demo", kv_branch, "body")
+    line1_kv = stamped_kv.splitlines()[0]
+    assert "VerySecretApiKeyValue98765" not in line1_kv
+    assert line1_kv == "[apex-eyes · repo: demo · branch: fix/api_key=REDACTED]"

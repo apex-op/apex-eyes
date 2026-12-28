@@ -563,6 +563,52 @@ async def test_git_diff_overrides_repo_noprefix_and_mnemonic_prefix(tmp_path: Pa
 
 
 @pytest.mark.anyio
+async def test_git_diff_literal_pathspec_blocks_magic_and_wildcards(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    repo = _init_repo(settings.workspace_root / "lit", branch="main")
+    (repo / "README.md").write_text("# Updated README\n", encoding="utf-8")
+    (repo / "src" / "app.py").write_text("x = 2\n", encoding="utf-8")
+
+    toolset = ReadOnlyToolset(settings)
+
+    # Pathspec magic and glob wildcards must NOT match modified files.
+    for magic in (":(glob)*", ":!README.md", "src/*"):
+        res = await toolset.git_diff(repo="lit", path=magic)
+        assert "(no diff)" in res
+        assert "Updated README" not in res
+        assert "x = 2" not in res
+
+    # Literal file and directory targets still work.
+    file_diff = await toolset.git_diff(repo="lit", path="src/app.py")
+    assert "x = 2" in file_diff
+    assert "Updated README" not in file_diff
+
+    dir_diff = await toolset.git_diff(repo="lit", path="src")
+    assert "x = 2" in dir_diff
+    assert "Updated README" not in dir_diff
+
+
+@pytest.mark.anyio
+async def test_branch_secret_redacted_in_line1_stamp_across_tools(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    secret_tok = "ghp_" + ("ZyXwVu9876543210" * 2)
+    repo = _init_repo(settings.workspace_root / "stamped", branch=f"feat/{secret_tok}")
+    (repo / "README.md").write_text("# Demo Repo\nModified line\n", encoding="utf-8")
+
+    toolset = ReadOnlyToolset(settings)
+    outputs = [
+        await toolset.list_workspace(repo="stamped"),
+        await toolset.read_file("README.md", repo="stamped"),
+        await toolset.search_code("Demo", repo="stamped"),
+        await toolset.git_status(repo="stamped"),
+        await toolset.git_diff(repo="stamped"),
+    ]
+    for out in outputs:
+        assert secret_tok not in out
+        assert out.splitlines()[0] == "[apex-eyes · repo: stamped · branch: feat/REDACTED]"
+
+
+@pytest.mark.anyio
 async def test_streamable_http_tools_call_returns_plain_text_with_stamp(tmp_path: Path) -> None:
     settings = _make_settings(tmp_path)
     _init_repo(settings.workspace_root / "api-repo", branch="main")

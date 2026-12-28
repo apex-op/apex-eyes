@@ -22,6 +22,7 @@ from apex_eyes.security import (
     BlockedPathError,
     NonRegularFileError,
     PathSecurityError,
+    advance_pem_block_state,
     has_symlink_component,
     is_binary_sample,
     is_blocked_path,
@@ -296,6 +297,30 @@ def _extract_diff_section_paths(section_lines: list[str]) -> list[str]:
     return paths
 
 
+def _redact_diff_section(section_lines: list[str]) -> str:
+    """Redact each diff hunk body independently so an orphaned-END cannot erase sibling diffs."""
+    out_parts: list[str] = []
+    hunk_body: list[str] = []
+    in_hunk = False
+
+    def _flush_hunk() -> None:
+        if hunk_body:
+            out_parts.append(redact_secrets("\n".join(hunk_body)))
+            hunk_body.clear()
+
+    for line in section_lines:
+        if line.startswith("@@ "):
+            _flush_hunk()
+            in_hunk = True
+            out_parts.append(redact_secrets(line))
+        elif in_hunk:
+            hunk_body.append(line)
+        else:
+            out_parts.append(line)
+    _flush_hunk()
+    return "\n".join(out_parts)
+
+
 def _filter_diff_sections(diff_text: str, *, include_lockfiles: bool) -> tuple[str, int]:
     if not diff_text.strip():
         return "", 0
@@ -320,7 +345,7 @@ def _filter_diff_sections(diff_text: str, *, include_lockfiles: bool) -> tuple[s
             continue
         if not include_lockfiles and any(_is_lockfile_path(p) for p in paths):
             continue
-        kept_sections.append("\n".join(sec))
+        kept_sections.append(_redact_diff_section(sec))
     return "\n".join(kept_sections).strip(), hidden_blocked
 
 
@@ -492,6 +517,7 @@ class ReadOnlyToolset:
         int | None,
         bool,
         bool,
+        bool,
     ]:
         mounted_repo = self._resolve_repo_or_error(repo)
         try:
@@ -519,6 +545,8 @@ class ReadOnlyToolset:
         truncated_bytes = False
         first_line_emitted: int | None = None
         last_line_emitted: int | None = None
+        started_in_pem = False
+        pem_overlap = b""
 
         def _process_raw_line(raw_line: bytes, *, force_truncated: bool = False) -> bool:
             """Process one line within [start_line, effective_end_line]; False stops streaming."""
@@ -561,28 +589,33 @@ class ReadOnlyToolset:
                 while pos < chunk_len:
                     next_lineno = lineno + 1
 
-                    # Phase 1: Skip pre-start_line bytes without retaining them in memory.
+                    # Phase 1: Skip pre-start_line bytes without retaining them, tracking PEM state.
                     if next_lineno < start_line:
-                        nl_idx = chunk.find(b"\n", pos)
-                        if nl_idx == -1:
-                            scanned_before_start += chunk_len - pos
-                            if scanned_before_start > READ_MAX_SCAN_BYTES:
-                                raise ToolError(
-                                    f"File exceeds {READ_MAX_SCAN_BYTES // (1024 * 1024)} MiB "
-                                    "scan limit before requested start_line."
-                                )
-                            in_skipped_line = True
-                            pos = chunk_len
-                        else:
-                            scanned_before_start += nl_idx - pos + 1
-                            if scanned_before_start > READ_MAX_SCAN_BYTES:
-                                raise ToolError(
-                                    f"File exceeds {READ_MAX_SCAN_BYTES // (1024 * 1024)} MiB "
-                                    "scan limit before requested start_line."
-                                )
-                            lineno += 1
-                            in_skipped_line = False
-                            pos = nl_idx + 1
+                        phase1_start = pos
+                        while pos < chunk_len and lineno + 1 < start_line:
+                            nl_idx = chunk.find(b"\n", pos)
+                            if nl_idx == -1:
+                                scanned_before_start += chunk_len - pos
+                                if scanned_before_start > READ_MAX_SCAN_BYTES:
+                                    raise ToolError(
+                                        f"File exceeds {READ_MAX_SCAN_BYTES // (1024 * 1024)} MiB "
+                                        "scan limit before requested start_line."
+                                    )
+                                in_skipped_line = True
+                                pos = chunk_len
+                            else:
+                                scanned_before_start += nl_idx - pos + 1
+                                if scanned_before_start > READ_MAX_SCAN_BYTES:
+                                    raise ToolError(
+                                        f"File exceeds {READ_MAX_SCAN_BYTES // (1024 * 1024)} MiB "
+                                        "scan limit before requested start_line."
+                                    )
+                                lineno += 1
+                                in_skipped_line = False
+                                pos = nl_idx + 1
+                        started_in_pem, pem_overlap = advance_pem_block_state(
+                            pem_overlap, chunk[phase1_start:pos], started_in_pem
+                        )
                         continue
 
                     # Phase 2: Past end_line / READ_MAX_LINES — stop on the first byte.
@@ -651,6 +684,7 @@ class ReadOnlyToolset:
             last_line_emitted,
             truncated_lines,
             truncated_bytes,
+            started_in_pem,
         )
 
     async def read_file(
@@ -676,6 +710,7 @@ class ReadOnlyToolset:
             last_line_emitted,
             truncated_lines,
             truncated_bytes,
+            started_in_pem,
         ) = await asyncio.to_thread(self._read_file_sync, repo, rel, start_line, end_line)
 
         branch = await resolve_branch(
@@ -692,7 +727,8 @@ class ReadOnlyToolset:
 
         if first_line_emitted is not None and last_line_emitted is not None:
             header_lines.append(f"File: {rel} (lines {first_line_emitted}-{last_line_emitted})")
-            body = "\n".join([*header_lines, *collected])
+            redacted_content = redact_secrets("\n".join(collected), in_pem_block=started_in_pem)
+            body = "\n".join([*header_lines, redacted_content])
         elif lineno == 0:
             header_lines.append(f"File: {rel} (empty file)")
             body = "\n".join(header_lines)
@@ -851,6 +887,7 @@ class ReadOnlyToolset:
             )
             try:
                 stdout_stream = proc.stdout
+                in_multiline_filename = False
                 while stdout_stream is not None:
                     remaining = deadline - loop.time()
                     if remaining <= 0:
@@ -867,15 +904,26 @@ class ReadOnlyToolset:
                         break
                     except ValueError:
                         # Line exceeded stream buffer limit; skip safely.
+                        in_multiline_filename = False
                         continue
 
                     if not raw_line:
                         break
 
-                    decoded = raw_line.rstrip(b"\r\n").decode("utf-8", errors="replace")
-                    raw_file, sep, rest = decoded.partition("\x00")
-                    if not sep:
+                    # Embedded newlines inside filenames emit NUL-less prefix line(s) before
+                    # `<tail>\x00<lineno>:<text>\n`; discard the entire multiline record.
+                    if b"\x00" not in raw_line:
+                        in_multiline_filename = True
                         continue
+                    if in_multiline_filename:
+                        in_multiline_filename = False
+                        continue
+
+                    raw_file_bytes, _sep, raw_rest_bytes = raw_line.rstrip(b"\r\n").partition(
+                        b"\x00"
+                    )
+                    raw_file = raw_file_bytes.decode("utf-8", errors="replace")
+                    rest = raw_rest_bytes.decode("utf-8", errors="replace")
                     if raw_file.startswith("./"):
                         raw_file = raw_file[2:]
                     try:
@@ -1013,7 +1061,7 @@ class ReadOnlyToolset:
             log_res = await run_git_readonly(
                 self._settings,
                 git_ctx,
-                ["log", "-n", "5", "--oneline", "--decorate=short"],
+                ["log", "-n", "5", "--oneline", "--decorate=short", "--no-show-signature"],
                 timeout_seconds=DEFAULT_GIT_TIMEOUT_SECONDS,
                 semaphore=self._subprocess_semaphore,
             )
@@ -1105,7 +1153,10 @@ class ReadOnlyToolset:
         if validated_base is not None:
             common_args.append(validated_base)
 
-        pathspecs: list[str] = ["--", str(rel_target) if rel_target is not None else "."]
+        pathspecs: list[str] = [
+            "--",
+            f":(literal){rel_target}" if rel_target is not None else ".",
+        ]
         pathspecs.extend(BLOCKED_GIT_PATHSPEC_EXCLUDES)
         if not include_lockfiles:
             pathspecs.extend(_LOCKFILE_GIT_EXCLUDES)

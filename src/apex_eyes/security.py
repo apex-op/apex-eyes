@@ -94,7 +94,7 @@ def _build_rg_iglobs() -> tuple[str, ...]:
         globs.append(f"!{dirname}")
         globs.append(f"!{dirname}/**")
         globs.append(f"!**/{dirname}/**")
-    globs.extend(["!.env*", "!.env*/**", "!**/.env*/**", "!*.env"])
+    globs.extend(["!.env*", "!.env*/**", "!**/.env*/**", "!*.env", "!*.env/**", "!**/*.env/**"])
     for ext in BLOCKED_KEY_CERT_EXTENSIONS:
         globs.append(f"!*{ext}")
     for prefix in BLOCKED_KEY_PREFIXES:
@@ -129,6 +129,7 @@ def _build_git_pathspec_excludes() -> tuple[str, ...]:
             ":(exclude,glob,icase)**/.env*",
             ":(exclude,glob,icase)**/.env*/**",
             ":(exclude,glob,icase)**/*.env",
+            ":(exclude,glob,icase)**/*.env/**",
         ]
     )
     for ext in BLOCKED_KEY_CERT_EXTENSIONS:
@@ -401,12 +402,35 @@ def is_binary_sample(sample: bytes) -> bool:
 
 
 # --- Uniform output secret redaction ---
-# Assemble PEM and token regexes cleanly so tracked source never contains literal secret headers.
-_PEM_BEGIN = "-----" + r"BEGIN [A-Z0-9 ]*PRIVATE KEY" + "-----"
-_PEM_END = "-----" + r"END [A-Z0-9 ]*PRIVATE KEY" + "-----"
+# Assemble PEM/PGP & token regexes cleanly so source never has literal secret headers.
+_PEM_LABEL_RE = r"[A-Z0-9 ]{0,64}PRIVATE KEY(?: BLOCK)?"
+_PEM_BEGIN = "-----" + "BEGIN " + _PEM_LABEL_RE + "-----"
+_PEM_END = "-----" + "END " + _PEM_LABEL_RE + "-----"
+_PEM_OVERLAP_BYTES = 128  # Exceeds max marker length (97 bytes) for boundary-spanning detection.
 
+_PEM_END_RE = re.compile(_PEM_END)
 _PEM_COMPLETE_RE = re.compile(_PEM_BEGIN + r"[\s\S]*?" + _PEM_END)
+_PEM_ORPHAN_END_RE = re.compile(r"\A[\s\S]*" + _PEM_END)
 _PEM_TRUNCATED_RE = re.compile(_PEM_BEGIN + r"[\s\S]*\Z")
+_PEM_MARKER_BYTES_RE = re.compile(
+    b"-----" + b"(?:(?P<begin>BEGIN)|(?P<end>END)) " + _PEM_LABEL_RE.encode("ascii") + b"-----"
+)
+
+
+def advance_pem_block_state(overlap: bytes, chunk: bytes, in_pem_block: bool) -> tuple[bool, bytes]:
+    """Track PEM/PGP private-key block state across streamed byte chunks in O(1) memory."""
+    prev = overlap[-_PEM_OVERLAP_BYTES:]
+    if not chunk:
+        return in_pem_block, prev
+    buf = prev + chunk
+    prev_len = len(prev)
+    state = in_pem_block
+    for match in _PEM_MARKER_BYTES_RE.finditer(buf):
+        if match.end() <= prev_len:
+            continue
+        state = match.group("begin") is not None
+    return state, buf[-_PEM_OVERLAP_BYTES:]
+
 
 _HIGH_CONFIDENCE_TOKEN_RE = re.compile(
     r"\b(?:"
@@ -441,7 +465,8 @@ _CREDENTIALED_URL_RE = re.compile(
 )
 
 _SECRET_KV_RE = re.compile(
-    r"""(?i)(["']?\b(?:[A-Z0-9_]*_)?(?:API_KEY|SECRET_KEY|PRIVATE_KEY|ACCESS_TOKEN|REFRESH_TOKEN|CLIENT_SECRET|AWS_SECRET_ACCESS_KEY|PASSWORD|DATABASE_URL)\b["']?\s*[:=]\s*)(["']?)([^\s"'#,;)}]+)\2"""
+    r"""(?i)(["']?\b(?:[A-Z0-9_]*_)?(?:API_KEY|SECRET_KEY|PRIVATE_KEY|ACCESS_TOKEN|REFRESH_TOKEN|CLIENT_SECRET|AWS_SECRET_ACCESS_KEY|PASSWORD|DATABASE_URL)\b["']?\s*[:=]\s*)"""
+    r"""(?:"((?:[^"\\\r\n]|\\[^\r\n])+)"|'((?:[^'\\\r\n]|\\[^\r\n])+)'|([^\s"'#,;)}]+))"""
 )
 
 _PLACEHOLDER_LITERALS: frozenset[str] = frozenset(
@@ -500,17 +525,31 @@ def _replace_credentialed_url(match: re.Match[str]) -> str:
 
 
 def _replace_secret_kv(match: re.Match[str]) -> str:
-    prefix, quote, value = match.group(1), match.group(2), match.group(3)
+    prefix = match.group(1)
+    dq_val, sq_val, uq_val = match.group(2), match.group(3), match.group(4)
+    if dq_val is not None:
+        quote, value = '"', dq_val
+    elif sq_val is not None:
+        quote, value = "'", sq_val
+    else:
+        quote, value = "", uq_val or ""
     if _is_placeholder(value, quoted=bool(quote)):
         return match.group(0)
     return f"{prefix}{quote}[REDACTED]{quote}"
 
 
-def redact_secrets(text: str) -> str:
-    """Uniformly redact PEM private keys, tokens, auth headers, URL passwords, and secret KVs."""
+def redact_secrets(text: str, *, in_pem_block: bool = False) -> str:
+    """Uniformly redact PEM/PGP keys, tokens, auth headers, URL passwords, and secret KVs."""
     if not text:
         return text
+    if in_pem_block:
+        end_match = _PEM_END_RE.search(text)
+        if end_match is None:
+            return "[REDACTED:PEM_PRIVATE_KEY]"
+        remainder = text[end_match.end() :]
+        return "[REDACTED:PEM_PRIVATE_KEY]" + redact_secrets(remainder)
     out = _PEM_COMPLETE_RE.sub("[REDACTED:PEM_PRIVATE_KEY]", text)
+    out = _PEM_ORPHAN_END_RE.sub("[REDACTED:PEM_PRIVATE_KEY]", out)
     out = _PEM_TRUNCATED_RE.sub("[REDACTED:PEM_PRIVATE_KEY]", out)
     out = _HIGH_CONFIDENCE_TOKEN_RE.sub("[REDACTED]", out)
     out = _AUTH_HEADER_RE.sub(_replace_auth_header, out)
