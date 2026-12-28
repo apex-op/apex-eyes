@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>apex-eyes Badge</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b1220;
+      --panel: #111c2e;
+      --border: #22324d;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --emerald: #34d399;
+      --emerald-bg: rgba(16, 185, 129, 0.14);
+      --emerald-border: rgba(52, 211, 153, 0.38);
+      --amber: #fbbf24;
+      --amber-bg: rgba(251, 191, 36, 0.14);
+      --danger: #f87171;
+      --danger-bg: rgba(248, 113, 113, 0.14);
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      width: 340px;
+      padding: 14px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 13px;
+      line-height: 1.4;
+    }
+
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 600;
+      font-size: 14px;
+    }
+
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--emerald);
+      flex-shrink: 0;
+    }
+
+    .status-chip {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+
+    .status-chip[data-ready="true"] {
+      background: var(--emerald-bg);
+      border-color: var(--emerald-border);
+      color: #a7f3d0;
+    }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      margin-bottom: 10px;
+    }
+
+    .field {
+      margin-bottom: 10px;
+    }
+
+    .field:last-of-type {
+      margin-bottom: 12px;
+    }
+
+    label {
+      display: block;
+      font-size: 12px;
+      font-weight: 600;
+      margin-bottom: 4px;
+      color: var(--text);
+    }
+
+    input {
+      width: 100%;
+      padding: 7px 9px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: #080e1a;
+      color: var(--text);
+      font-size: 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    input:focus {
+      outline: 2px solid var(--emerald);
+      outline-offset: 1px;
+    }
+
+    .hint {
+      margin-top: 4px;
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .actions {
+      display: flex;
+      gap: 8px;
+    }
+
+    button {
+      appearance: none;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      padding: 7px 11px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      color: var(--text);
+      background: #17253d;
+    }
+
+    button:hover:not(:disabled) {
+      filter: brightness(1.1);
+    }
+
+    button:focus-visible {
+      outline: 2px solid var(--emerald);
+      outline-offset: 1px;
+    }
+
+    button:disabled {
+      opacity: 0.6;
+      cursor: default;
+    }
+
+    .btn-primary {
+      flex: 1;
+      background: var(--emerald-bg);
+      border-color: var(--emerald-border);
+      color: #a7f3d0;
+    }
+
+    .btn-kill {
+      width: 100%;
+      background: var(--emerald-bg);
+      border-color: var(--emerald-border);
+      color: #a7f3d0;
+    }
+
+    .btn-kill[data-state="confirming"] {
+      background: var(--amber-bg);
+      border-color: rgba(251, 191, 36, 0.55);
+      color: #fde68a;
+    }
+
+    .btn-kill[data-state="error"] {
+      background: var(--danger-bg);
+      border-color: rgba(248, 113, 113, 0.5);
+      color: #fecaca;
+    }
+
+    .btn-kill[data-state="stopped"] {
+      background: rgba(148, 163, 184, 0.14);
+      border-color: rgba(148, 163, 184, 0.35);
+      color: #cbd5e1;
+    }
+
+    .kill-row {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .message {
+      min-height: 16px;
+      margin: 0;
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .message[data-tone="ok"] {
+      color: #a7f3d0;
+    }
+
+    .message[data-tone="error"] {
+      color: #fecaca;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span class="dot" aria-hidden="true"></span>
+      <span>apex-eyes Badge</span>
+    </div>
+    <span id="status-chip" class="status-chip" data-ready="false">Not configured</span>
+  </header>
+
+  <form id="config-form" class="card" novalidate>
+    <div class="field">
+      <label for="origin-input">apex-eyes Origin</label>
+      <input
+        id="origin-input"
+        type="url"
+        placeholder="https://&lt;APEX_MINI_TS_FQDN&gt;"
+        autocomplete="off"
+        spellcheck="false"
+        required
+      >
+      <div class="hint">Single-origin permission is requested on Save (HTTPS or loopback HTTP).</div>
+    </div>
+
+    <div class="field">
+      <label for="token-input">Kill-Only Bearer Token</label>
+      <input
+        id="token-input"
+        type="password"
+        placeholder="Paste kill-only token"
+        autocomplete="off"
+        spellcheck="false"
+      >
+      <div id="token-hint" class="hint">Stored locally in chrome.storage.local; never echoed back.</div>
+    </div>
+
+    <div class="actions">
+      <button id="save-btn" type="submit" class="btn-primary">Save</button>
+      <button id="clear-btn" type="button">Clear</button>
+    </div>
+  </form>
+
+  <section class="card kill-row" aria-label="Manual Funnel Kill Switch">
+    <button id="kill-btn" type="button" class="btn-kill" data-state="idle">Off</button>
+    <p id="status-message" class="message" role="status" aria-live="polite"></p>
+  </section>
+
+  <script src="shared.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>
