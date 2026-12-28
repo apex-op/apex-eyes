@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ipaddress
 import math
 import os
+import re
 import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -19,6 +21,9 @@ DEFAULT_BODY_READ_TIMEOUT_SECONDS = 5.0  # Bound slow-POST body reads against sl
 DEFAULT_MAX_CONCURRENT_SHUTDOWN_REQUESTS = 4  # Isolated concurrency cap for POST /shutdown
 DEFAULT_MAX_CONCURRENT_SUBPROCESSES = 4  # Shared cap on concurrent git/rg subprocesses
 
+_ORIGIN_FORBIDDEN_CHARS: frozenset[str] = frozenset({"?", "#", "@", "\\", '"', "'", "<", ">"})
+_DNS_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+
 
 def validate_public_origin(origin: str) -> str:
     """Validate an authoritative http/https origin with no trailing slash, credentials, or path."""
@@ -26,6 +31,13 @@ def validate_public_origin(origin: str) -> str:
         raise ValueError("public_origin must be a valid origin without a trailing slash")
     if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in origin):
         raise ValueError("public_origin must not contain whitespace or control characters")
+    if not origin.isascii():
+        raise ValueError("public_origin must contain ASCII characters only")
+    if any(ch in _ORIGIN_FORBIDDEN_CHARS for ch in origin):
+        raise ValueError("public_origin contains forbidden characters")
+    if not (origin.startswith("http://") or origin.startswith("https://")):
+        raise ValueError("public_origin scheme must be lowercase 'http://' or 'https://'")
+
     parsed = urlsplit(origin)
     if parsed.scheme not in {"http", "https"}:
         raise ValueError("public_origin scheme must be 'http' or 'https'")
@@ -33,10 +45,42 @@ def validate_public_origin(origin: str) -> str:
         raise ValueError("public_origin must include a host")
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("public_origin must not include credentials")
-    if parsed.port is not None and not (1 <= parsed.port <= 65535):
-        raise ValueError("public_origin port must be between 1 and 65535")
     if parsed.path or parsed.query or parsed.fragment:
         raise ValueError("public_origin must not include a path, query, or fragment")
+
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("public_origin port must be an integer between 1 and 65535") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("public_origin port must be between 1 and 65535")
+
+    hostname = parsed.hostname
+    if "%" in hostname:
+        raise ValueError("public_origin host must not include an IPv6 zone identifier")
+
+    try:
+        ip = ipaddress.ip_address(hostname)
+    except ValueError:
+        if len(hostname) > 253 or hostname.startswith(".") or hostname.endswith("."):
+            raise ValueError(
+                "public_origin host must be a valid DNS hostname or IP address"
+            ) from None
+        labels = hostname.split(".")
+        if any(not _DNS_LABEL_RE.fullmatch(label) for label in labels):
+            raise ValueError("public_origin host contains an invalid DNS label") from None
+        if labels[-1].isdigit():
+            raise ValueError(
+                "public_origin host must be a valid DNS hostname or IP address"
+            ) from None
+        expected_host = hostname
+    else:
+        expected_host = f"[{hostname}]" if isinstance(ip, ipaddress.IPv6Address) else hostname
+
+    expected_netloc = f"{expected_host}:{port}" if port is not None else expected_host
+    if parsed.netloc.lower() != expected_netloc:
+        raise ValueError("public_origin host/port must be in canonical form")
+
     return origin
 
 

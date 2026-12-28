@@ -24,10 +24,16 @@ See [SPEC.md](SPEC.md) for the V1 architecture, security invariants, scope, and 
 2. **Tailscale ACL / Funnel policy:** ensure your Tailscale ACL allows `apex-air` → `apex-mini:443` and grants Funnel (`nodeAttrs` `funnel`) on `apex-mini`.
 
 ### 2. Install on `apex-mini` (`apexadmin`)
-Run the root installer via its **absolute path** so `apexadmin` never needs to `cd` into `/home/apexdev` (which stays `700 apexdev:apexdev`):
+First, install a root-owned `uv` binary at `/usr/local/bin/uv` (one-time prerequisite; the installer refuses non-root, writable, or symlinked `uv` paths):
 
 ```bash
-sudo /home/apexdev/dev/apex-eyes/deploy/install.sh --uv-bin /home/apexdev/.local/bin/uv
+sudo install -m 0755 -o root -g root /home/apexdev/.local/bin/uv /usr/local/bin/uv
+```
+
+Then run the root installer via its **absolute path** so `apexadmin` never needs to `cd` into `/home/apexdev` (which stays `700 apexdev:apexdev`):
+
+```bash
+sudo /home/apexdev/dev/apex-eyes/deploy/install.sh --uv-bin /usr/local/bin/uv
 ```
 
 Optional installer flags:
@@ -169,7 +175,7 @@ APEX_EYES_DB_PATH=/tmp/apex-eyes-dev.sqlite3 uv run --offline --frozen python -m
 ### Upgrade
 1. Re-run the installer on `apex-mini` (`apexadmin`) via absolute path (preserves `/etc/apex-eyes/apex-eyes.env` and `/var/lib/apex-eyes/oauth.sqlite3`):
    ```bash
-   sudo /home/apexdev/dev/apex-eyes/deploy/install.sh --uv-bin /home/apexdev/.local/bin/uv
+   sudo /home/apexdev/dev/apex-eyes/deploy/install.sh --uv-bin /usr/local/bin/uv
    ```
 2. On `apex-air`, open `brave://extensions` and click the **Reload** button on the unpacked **apex-eyes** extension.
 

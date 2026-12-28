@@ -4,13 +4,15 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=30
 User=apexeyes
 Group=apexeyes
 SupplementaryGroups=apexdev
-EnvironmentFile=-/etc/apex-eyes/apex-eyes.env
+EnvironmentFile=/etc/apex-eyes/apex-eyes.env
 WorkingDirectory=/opt/apex-eyes
-ExecStart=/opt/apex-eyes/.venv/bin/python -m apex_eyes
+ExecStart=/opt/apex-eyes/.venv/bin/python -I -m apex_eyes
 Restart=no
 RuntimeMaxSec=7200
 MemoryMax=512M

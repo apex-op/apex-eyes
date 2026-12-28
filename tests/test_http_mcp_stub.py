@@ -6,6 +6,7 @@ import asyncio
 import json
 import math
 import socket
+import tempfile
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -16,9 +17,14 @@ import pytest
 import uvicorn
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from apex_eyes.__main__ import DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS, build_uvicorn_config
+from apex_eyes.__main__ import (
+    DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS,
+    NotifyUvicornServer,
+    build_uvicorn_config,
+    sd_notify,
+)
 from apex_eyes.app import SecurityHardeningMiddleware, create_app
-from apex_eyes.config import Settings
+from apex_eyes.config import Settings, validate_public_origin
 from apex_eyes.storage import OAuthStore
 
 
@@ -975,3 +981,159 @@ async def test_real_uvicorn_shutdown_exits_promptly_with_open_mcp_sse_stream(
             await asyncio.gather(server_task, return_exceptions=True)
         sock.close()
         store.close()
+
+
+def test_validate_public_origin_strict_rules() -> None:
+    for valid in (
+        "https://apex-mini.example.internal",
+        "https://Apex-Mini.Example.Internal",
+        "http://127.0.0.1:8788",
+        "http://127.0.0.1",
+        "http://localhost:8788",
+        "http://[::1]:8788",
+        "https://[::1]",
+        "https://a.b",
+    ):
+        assert validate_public_origin(valid) == valid
+
+    overlong_host = ".".join(["a" * 50] * 6)  # 305 chars > 253
+    overlong_label = "a" * 64
+    for invalid in (
+        "",
+        "https://example.com/",
+        "https://example.com/mcp",
+        "https://example.com:",
+        "http://[::1]:",
+        "https://example.com:080",
+        "http://[::1]:08788",
+        "https://example.com:0",
+        "https://example.com:65536",
+        "https://example.com:abc",
+        "https://example.com:+80",
+        "https://example.com?",
+        "https://example.com#",
+        "https://example.com?a=1",
+        "https://example.com#frag",
+        "https://exämple.com",
+        "https://example.com\n",
+        "https://example.com\t",
+        "https://example.com\x00",
+        "https://<APEX_MINI_TS_FQDN>",
+        'https://example.com"x',
+        "https://example.com'x",
+        "https://example.com\\x",
+        "https://user@example.com",
+        "https://user:pass@example.com",
+        "https://-bad.example",
+        "https://bad-.example",
+        "https://a..b",
+        "https://.example.com",
+        "https://example.com.",
+        "https://bad_host.example",
+        f"https://{overlong_label}.example",
+        f"https://{overlong_host}",
+        "http://999.999.999.999",
+        "http://127.1",
+        "http://::1:8788",
+        "https://[fe80::1%eth0]",
+        "https://[fe80::1%25eth0]",
+        "HTTPS://example.com",
+        "Http://example.com",
+        "ftp://example.com",
+    ):
+        with pytest.raises(ValueError):
+            validate_public_origin(invalid)
+
+
+def test_sd_notify_helper_validation_and_delivery(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("NOTIFY_SOCKET", raising=False)
+    assert sd_notify("READY=1") is False
+
+    for bad_addr in ("", "/", "@", "relative/sock", "/nonexistent/apex-eyes-notify.sock"):
+        assert sd_notify("READY=1", notify_socket=bad_addr) is False
+
+    with tempfile.TemporaryDirectory(prefix="ae-sd-") as tmpdir:
+        sock_path = str(Path(tmpdir) / "n")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as recv_sock:
+            recv_sock.bind(sock_path)
+            recv_sock.settimeout(2.0)
+
+            assert sd_notify("READY=1", notify_socket=sock_path) is True
+            assert recv_sock.recv(64) == b"READY=1"
+
+            monkeypatch.setenv("NOTIFY_SOCKET", sock_path)
+            assert sd_notify("STOPPING=1") is True
+            assert recv_sock.recv(64) == b"STOPPING=1"
+
+
+@pytest.mark.anyio
+async def test_notify_uvicorn_server_lifecycle_and_failed_bind(tmp_path: Path) -> None:
+    with tempfile.TemporaryDirectory(prefix="ae-sd-") as tmpdir:
+        notify_path = str(Path(tmpdir) / "n")
+        recv_sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        recv_sock.bind(notify_path)
+        recv_sock.setblocking(False)
+
+        listen_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listen_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listen_sock.bind(("127.0.0.1", 0))
+        listen_sock.listen(16)
+        port = int(listen_sock.getsockname()[1])
+
+        settings = Settings(
+            host="127.0.0.1",
+            port=port,
+            db_path=tmp_path / "oauth.sqlite3",
+            public_origin=f"http://127.0.0.1:{port}",
+        )
+        store = OAuthStore(settings.db_path)
+        app = create_app(settings, store=store)
+        config = build_uvicorn_config(app, settings)
+        server = NotifyUvicornServer(config, notify_socket=notify_path)
+
+        loop = asyncio.get_running_loop()
+        server_task = asyncio.create_task(server.serve(sockets=[listen_sock]))
+        try:
+            ready_msg = await asyncio.wait_for(loop.sock_recv(recv_sock, 64), timeout=5.0)
+            assert ready_msg == b"READY=1"
+
+            # Socket must already be accepting HTTP requests as soon as READY=1 arrives.
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=3.0) as http:
+                health = await http.get("/healthz")
+                assert health.status_code == 200
+                assert health.json() == {"status": "ok"}
+
+            server.should_exit = True
+            stopping_msg = await asyncio.wait_for(loop.sock_recv(recv_sock, 64), timeout=5.0)
+            assert stopping_msg == b"STOPPING=1"
+            await asyncio.wait_for(server_task, timeout=5.0)
+        finally:
+            if not server_task.done():
+                server.should_exit = True
+                server.force_exit = True
+                await asyncio.gather(server_task, return_exceptions=True)
+            listen_sock.close()
+
+        # Failed startup (already-bound port) must NEVER emit READY=1.
+        busy_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        busy_sock.bind(("127.0.0.1", 0))
+        busy_sock.listen(1)
+        busy_port = int(busy_sock.getsockname()[1])
+        try:
+            busy_settings = Settings(
+                host="127.0.0.1",
+                port=busy_port,
+                db_path=tmp_path / "oauth.sqlite3",
+                public_origin=f"http://127.0.0.1:{busy_port}",
+            )
+            busy_config = build_uvicorn_config(app, busy_settings)
+            busy_server = NotifyUvicornServer(busy_config, notify_socket=notify_path)
+            with pytest.raises(SystemExit):
+                await busy_server.serve()
+            assert busy_server.started is False
+            with pytest.raises(BlockingIOError):
+                recv_sock.recv(64)
+        finally:
+            busy_sock.close()
+            recv_sock.close()
+            store.close()

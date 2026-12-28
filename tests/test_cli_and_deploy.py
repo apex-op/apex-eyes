@@ -56,11 +56,21 @@ class FakeSystemctl:
         service_active: bool = False,
         funnel_active: bool = False,
         stop_rc: int = 0,
+        main_pid: str = "4242",
+        main_pid_rc: int = 0,
+        restart_rc: int = 0,
+        start_funnel_rc: int = 0,
+        daemon_reload_rc: int = 0,
     ) -> None:
         self.calls: list[list[str]] = []
         self.service_active = service_active
         self.funnel_active = funnel_active
         self.stop_rc = stop_rc
+        self.main_pid = main_pid
+        self.main_pid_rc = main_pid_rc
+        self.restart_rc = restart_rc
+        self.start_funnel_rc = start_funnel_rc
+        self.daemon_reload_rc = daemon_reload_rc
 
     def run(self, args: Sequence[str]) -> CommandResult:
         cmd = list(args)
@@ -70,9 +80,13 @@ class FakeSystemctl:
 
         verb = cmd[0]
         if verb == "daemon-reload":
+            if self.daemon_reload_rc != 0:
+                return CommandResult(returncode=self.daemon_reload_rc, stderr="daemon-reload fail")
             return CommandResult(returncode=0)
         if verb == "restart" and len(cmd) == 2:
             if cmd[1] == SERVICE_UNIT:
+                if self.restart_rc != 0:
+                    return CommandResult(returncode=self.restart_rc, stderr="restart failed")
                 self.service_active = True
                 # Mirror BindsTo=apex-eyes.service stopping Funnel on service restart.
                 self.funnel_active = False
@@ -83,6 +97,10 @@ class FakeSystemctl:
             if cmd[1] == SERVICE_UNIT:
                 self.service_active = True
             elif cmd[1] == FUNNEL_UNIT:
+                if self.start_funnel_rc != 0:
+                    return CommandResult(
+                        returncode=self.start_funnel_rc, stderr="funnel start failed"
+                    )
                 self.funnel_active = True
             return CommandResult(returncode=0)
         if verb == "stop" and len(cmd) == 2:
@@ -104,6 +122,10 @@ class FakeSystemctl:
                 returncode=0 if active else 3,
                 stdout="active\n" if active else "inactive\n",
             )
+        if verb == "show" and cmd == ["show", "--property=MainPID", "--value", SERVICE_UNIT]:
+            if self.main_pid_rc != 0:
+                return CommandResult(returncode=self.main_pid_rc, stderr="show MainPID failed")
+            return CommandResult(returncode=0, stdout=f"{self.main_pid}\n")
         if verb == "show" and len(cmd) == 3:
             unit = cmd[2]
             active = (
@@ -253,17 +275,27 @@ def test_resolve_host_repo_mount_normal_symlink_and_invalid_slugs(tmp_path: Path
     outside = tmp_path / "outside"
     outside.mkdir()
 
-    # Non-git directory and regular .git directory both produce repo-only mount.
+    # Non-git directory and regular .git directory both produce repo-only mount with inode IDs.
     plain = dev_root / "plain-repo"
     plain.mkdir()
+    plain_st = os.lstat(plain)
     assert resolve_host_repo_mount(dev_root, "plain-repo") == RepoMountSpec(
-        slug="plain-repo", host_repo=plain.resolve(), host_git_dir=None
+        slug="plain-repo",
+        host_repo=plain.resolve(),
+        host_git_dir=None,
+        host_repo_id=(plain_st.st_dev, plain_st.st_ino),
+        host_git_dir_id=None,
     )
 
     normal_git = dev_root / "normal-git"
     (normal_git / ".git").mkdir(parents=True)
+    normal_st = os.lstat(normal_git)
     assert resolve_host_repo_mount(dev_root, "normal-git") == RepoMountSpec(
-        slug="normal-git", host_repo=normal_git.resolve(), host_git_dir=None
+        slug="normal-git",
+        host_repo=normal_git.resolve(),
+        host_git_dir=None,
+        host_repo_id=(normal_st.st_dev, normal_st.st_ino),
+        host_git_dir_id=None,
     )
 
     # Reject invalid slugs, missing repos, non-directories, symlinked repos, symlinked .git.
@@ -307,9 +339,13 @@ def test_resolve_host_repo_mount_linked_worktree_direct_gitdir_and_escapes(tmp_p
     _run_git(main_repo, "worktree", "add", "-b", "feat/test", str(wt_repo))
 
     spec = resolve_host_repo_mount(dev_root, "wt-feature")
+    wt_st = os.lstat(wt_repo)
+    main_git_st = os.lstat(main_repo / ".git")
     assert spec.slug == "wt-feature"
     assert spec.host_repo == wt_repo.resolve()
     assert spec.host_git_dir == (main_repo / ".git").resolve()
+    assert spec.host_repo_id == (wt_st.st_dev, wt_st.st_ino)
+    assert spec.host_git_dir_id == (main_git_st.st_dev, main_git_st.st_ino)
 
     # Verify compatibility with workspace.resolve_git_context (Case 1).
     ws_root = tmp_path / "workspace"
@@ -338,7 +374,11 @@ def test_resolve_host_repo_mount_linked_worktree_direct_gitdir_and_escapes(tmp_p
     direct_repo.mkdir()
     (direct_repo / ".git").write_text("gitdir: ../bare.git\n", encoding="utf-8")
     direct_spec = resolve_host_repo_mount(dev_root, "direct-repo")
+    direct_st = os.lstat(direct_repo)
+    bare_st = os.lstat(bare_git)
     assert direct_spec.host_git_dir == bare_git.resolve()
+    assert direct_spec.host_repo_id == (direct_st.st_dev, direct_st.st_ino)
+    assert direct_spec.host_git_dir_id == (bare_st.st_dev, bare_st.st_ino)
 
     # Security escapes:
     # 1. gitdir escaping outside dev_root.
@@ -445,6 +485,10 @@ def test_cli_lifecycle_on_drop_off_status(tmp_path: Path) -> None:
     dev_root.mkdir()
     (dev_root / "alpha").mkdir()
     (dev_root / "beta").mkdir()
+    proc_root = tmp_path / "proc_root"
+    proc_root.mkdir()
+    # Parent-level symlink exposes real (st_dev, st_ino) for leaf directories under lstat.
+    (proc_root / "workspace").symlink_to(dev_root)
     dropin_path = tmp_path / "run" / "apex-eyes.service.d" / "mounts.conf"
     db_path = tmp_path / "oauth.sqlite3"
     fake_ctl = FakeSystemctl()
@@ -467,10 +511,11 @@ def test_cli_lifecycle_on_drop_off_status(tmp_path: Path) -> None:
             systemctl=fake_ctl,
             stdout=out,
             stderr=err,
+            proc_root_resolver=lambda _pid: proc_root,
         )
         return rc, out.getvalue(), err.getvalue()
 
-    # 1. `on beta alpha alpha` deduplicates, sorts, starts daemon + Funnel.
+    # 1. `on beta alpha alpha` deduplicates, sorts, verifies mounts, starts daemon + Funnel.
     rc, out, err = invoke("on", "beta", "alpha", "alpha")
     assert rc == 0, err
     assert "alpha, beta" in out
@@ -478,12 +523,13 @@ def test_cli_lifecycle_on_drop_off_status(tmp_path: Path) -> None:
     assert fake_ctl.calls == [
         ["daemon-reload"],
         ["restart", SERVICE_UNIT],
+        ["show", "--property=MainPID", "--value", SERVICE_UNIT],
         ["start", FUNNEL_UNIT],
     ]
     assert fake_ctl.service_active is True
     assert fake_ctl.funnel_active is True
 
-    # 2. `status --json` reports active units and both mounts.
+    # 2. `status --json` reports active units, active mounts, and empty stale_mounts.
     fake_ctl.calls.clear()
     rc, out, err = invoke("status", "--json")
     assert rc == 0, err
@@ -491,22 +537,25 @@ def test_cli_lifecycle_on_drop_off_status(tmp_path: Path) -> None:
     assert status_data["service"]["active_state"] == "active"
     assert status_data["funnel"]["active_state"] == "active"
     assert [m["slug"] for m in status_data["mounts"]] == ["alpha", "beta"]
+    assert status_data["stale_mounts"] == []
 
-    # 3. `drop beta` while Funnel is active re-starts Funnel after service restart.
+    # 3. `drop beta` while Funnel is active re-verifies mounts and re-starts Funnel.
     fake_ctl.calls.clear()
     rc, out, err = invoke("drop", "beta")
     assert rc == 0, err
     assert fake_ctl.calls == [
+        ["is-active", SERVICE_UNIT],
         ["is-active", FUNNEL_UNIT],
         ["daemon-reload"],
         ["restart", SERVICE_UNIT],
+        ["show", "--property=MainPID", "--value", SERVICE_UNIT],
         ["start", FUNNEL_UNIT],
     ]
     assert [m.slug for m in parse_mounts_dropin(dropin_path.read_text(encoding="utf-8"))] == [
         "alpha"
     ]
 
-    # 4. `on alpha beta --no-funnel` starts daemon and stops Funnel.
+    # 4. `on alpha beta --no-funnel` starts daemon, verifies mounts, and stops Funnel.
     fake_ctl.calls.clear()
     rc, out, err = invoke("on", "alpha", "beta", "--no-funnel")
     assert rc == 0, err
@@ -514,6 +563,7 @@ def test_cli_lifecycle_on_drop_off_status(tmp_path: Path) -> None:
     assert fake_ctl.calls == [
         ["daemon-reload"],
         ["restart", SERVICE_UNIT],
+        ["show", "--property=MainPID", "--value", SERVICE_UNIT],
         ["stop", FUNNEL_UNIT],
     ]
     assert fake_ctl.service_active is True
@@ -524,9 +574,11 @@ def test_cli_lifecycle_on_drop_off_status(tmp_path: Path) -> None:
     rc, out, err = invoke("drop", "beta")
     assert rc == 0, err
     assert fake_ctl.calls == [
+        ["is-active", SERVICE_UNIT],
         ["is-active", FUNNEL_UNIT],
         ["daemon-reload"],
         ["restart", SERVICE_UNIT],
+        ["show", "--property=MainPID", "--value", SERVICE_UNIT],
     ]
     assert fake_ctl.funnel_active is False
 
@@ -540,6 +592,7 @@ def test_cli_lifecycle_on_drop_off_status(tmp_path: Path) -> None:
     rc, out, err = invoke("drop", "alpha")
     assert rc == 0, err
     assert fake_ctl.calls == [
+        ["is-active", SERVICE_UNIT],
         ["stop", FUNNEL_UNIT],
         ["stop", SERVICE_UNIT],
         ["daemon-reload"],
@@ -727,12 +780,15 @@ def test_systemd_unit_templates_hardening_invariants() -> None:
         assert "[Install]" not in non_comment_lines
 
     for directive in (
+        "Type=notify",
+        "NotifyAccess=main",
+        "TimeoutStartSec=30",
         "User=apexeyes",
         "Group=apexeyes",
         "SupplementaryGroups=apexdev",
-        "EnvironmentFile=-/etc/apex-eyes/apex-eyes.env",
+        "EnvironmentFile=/etc/apex-eyes/apex-eyes.env",
         "WorkingDirectory=/opt/apex-eyes",
-        "ExecStart=/opt/apex-eyes/.venv/bin/python -m apex_eyes",
+        "ExecStart=/opt/apex-eyes/.venv/bin/python -I -m apex_eyes",
         "Restart=no",
         "RuntimeMaxSec=7200",
         "MemoryMax=512M",
@@ -763,6 +819,8 @@ def test_systemd_unit_templates_hardening_invariants() -> None:
         "UMask=0077",
     ):
         assert directive in service_text, f"Missing directive in apex-eyes.service: {directive}"
+    assert "Type=simple" not in service_text
+    assert "EnvironmentFile=-/etc/apex-eyes/apex-eyes.env" not in service_text
 
     for directive in (
         "BindsTo=apex-eyes.service",
@@ -820,8 +878,15 @@ def test_deploy_scripts_syntax_permissions_and_invariants() -> None:
                 assert "/home/apexdev" not in stripped
 
     assert "UV_PYTHON_DOWNLOADS=never" in install_text
+    assert "--no-editable" in install_text
     assert "/usr/bin/python3" in install_text
     assert "/usr/local/sbin/apex-eyes" in install_text
+    assert "/opt/apex-eyes/.venv/bin/python -I -m apex_eyes.cli" in install_text
+    assert "validate_uv_bin" in install_text
+    assert "validate_public_origin_arg" in install_text
+    assert "stage_source_tree" in install_text
+    assert "mv -T" in install_text
+    assert "cp -a" not in install_text
     assert "systemctl enable" not in install_text
 
     # Uninstall must only rmdir /workspace and /workspace-git (never rm -rf /workspace).
@@ -829,6 +894,12 @@ def test_deploy_scripts_syntax_permissions_and_invariants() -> None:
     assert "rmdir /workspace-git" in uninstall_text
     assert "rm -rf /workspace" not in uninstall_text
     assert "--purge" in uninstall_text
+    assert "remove_service_user_and_group" in uninstall_text
+    assert "userdel" in uninstall_text
+    assert "groupdel" in uninstall_text
+    for line in uninstall_text.splitlines():
+        if "userdel" in line or "groupdel" in line:
+            assert "|| true" not in line
 
     # apex-air zsh wrappers: expected functions, safe zsh quoting, zero inbound listeners.
     for fn in ("apex-eyes-on()", "apex-eyes-drop()", "apex-eyes-off()", "apex-eyes-status()"):
@@ -1102,3 +1173,662 @@ def test_cli_setup_client_and_widget_helpers(
     with OAuthStore(db_path, clock=clock) as store:
         assert len(store.list_clients(include_revoked=True)) == clients_before
         assert len(store.list_tokens(include_revoked=True)) == tokens_before
+
+
+# ---------------------------------------------------------------------------
+# 7. UNIT-10 Hardening Tests: specifiers, mount identity + rollback, status, deploy helpers
+# ---------------------------------------------------------------------------
+
+
+def test_systemd_specifier_percent_rejected(tmp_path: Path) -> None:
+    # 1. Host dev_root containing '%' rejected by resolve_host_repo_mount.
+    pct_root = tmp_path / "dev%u"
+    pct_root.mkdir()
+    (pct_root / "repo").mkdir()
+    with pytest.raises(CliError, match="BindReadOnlyPaths"):
+        resolve_host_repo_mount(pct_root, "repo")
+
+    # 2. Linked gitdir containing '%' rejected by resolve_host_repo_mount.
+    dev_root = tmp_path / "dev"
+    dev_root.mkdir()
+    pct_git = dev_root / "bad%n.git"
+    pct_git.mkdir()
+    (pct_git / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    repo = dev_root / "my-repo"
+    repo.mkdir()
+    (repo / ".git").write_text("gitdir: ../bad%n.git\n", encoding="utf-8")
+    with pytest.raises(CliError, match="BindReadOnlyPaths"):
+        resolve_host_repo_mount(dev_root, "my-repo")
+
+    # 3. render_mounts_dropin and parse_mounts_dropin reject '%' in repo or git dir paths.
+    with pytest.raises(CliError, match="BindReadOnlyPaths"):
+        render_mounts_dropin([RepoMountSpec(slug="r", host_repo=Path("/srv/dev%n/r"))])
+    with pytest.raises(CliError, match="BindReadOnlyPaths"):
+        render_mounts_dropin(
+            [
+                RepoMountSpec(
+                    slug="r",
+                    host_repo=Path("/srv/dev/r"),
+                    host_git_dir=Path("/srv/dev/git%p"),
+                )
+            ]
+        )
+    with pytest.raises(CliError, match="BindReadOnlyPaths"):
+        parse_mounts_dropin("[Service]\nBindReadOnlyPaths=/srv/dev%n/r:/workspace/r:norbind\n")
+
+
+def test_cli_on_and_drop_mount_verification_and_fail_closed_rollback(tmp_path: Path) -> None:
+    dev_root = tmp_path / "dev"
+    dev_root.mkdir()
+    alpha = dev_root / "alpha"
+    alpha.mkdir()
+
+    # Beta uses a direct gitdir named "beta" under dev_root/gitdirs so parent symlink works cleanly.
+    gitdirs = dev_root / "gitdirs"
+    gitdirs.mkdir()
+    beta_git = gitdirs / "beta"
+    beta_git.mkdir()
+    (beta_git / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    beta = dev_root / "beta"
+    beta.mkdir()
+    (beta / ".git").write_text("gitdir: ../gitdirs/beta\n", encoding="utf-8")
+
+    # Good proc_root: parent symlinks expose real (st_dev, st_ino) for both workspace & git dirs.
+    good_proc = tmp_path / "proc_good"
+    good_proc.mkdir()
+    (good_proc / "workspace").symlink_to(dev_root)
+    (good_proc / "workspace-git").symlink_to(gitdirs)
+
+    dropin_path = tmp_path / "run" / "apex-eyes.service.d" / "mounts.conf"
+    db_path = tmp_path / "oauth.sqlite3"
+
+    def run_with(
+        ctl: FakeSystemctl,
+        proc_dir: Path,
+        *argv: str,
+    ) -> tuple[int, str, str]:
+        out = io.StringIO()
+        err = io.StringIO()
+        rc = run_cli(
+            [
+                "--dev-root",
+                str(dev_root),
+                "--dropin-path",
+                str(dropin_path),
+                "--db-path",
+                str(db_path),
+                "--service-user",
+                "",
+                *argv,
+            ],
+            systemctl=ctl,
+            stdout=out,
+            stderr=err,
+            proc_root_resolver=lambda _pid: proc_dir,
+        )
+        return rc, out.getvalue(), err.getvalue()
+
+    def assert_rolled_back(ctl: FakeSystemctl) -> None:
+        assert not dropin_path.exists()
+        assert not dropin_path.parent.exists()
+        assert ctl.service_active is False
+        assert ctl.funnel_active is False
+        assert ctl.calls[-3:] == [
+            ["stop", FUNNEL_UNIT],
+            ["stop", SERVICE_UNIT],
+            ["daemon-reload"],
+        ]
+
+    # 1. Positive `on alpha beta` and `drop alpha` with both workspace and workspace-git verified.
+    ctl_ok = FakeSystemctl()
+    rc, out, err = run_with(ctl_ok, good_proc, "on", "alpha", "beta")
+    assert rc == 0, err
+    assert "linked git mounts: beta" in out
+    rc, out, err = run_with(ctl_ok, good_proc, "drop", "alpha")
+    assert rc == 0, err
+    assert "active repos=[beta]" in out
+
+    # Prepare failure proc_root variants.
+    missing_proc = tmp_path / "proc_missing"
+    (missing_proc / "workspace").mkdir(parents=True)
+
+    leaf_symlink_proc = tmp_path / "proc_leaf_symlink"
+    (leaf_symlink_proc / "workspace").mkdir(parents=True)
+    (leaf_symlink_proc / "workspace" / "alpha").symlink_to(alpha)
+
+    wrong_inode_proc = tmp_path / "proc_wrong_inode"
+    (wrong_inode_proc / "workspace" / "alpha").mkdir(parents=True)
+
+    missing_git_proc = tmp_path / "proc_missing_git"
+    missing_git_proc.mkdir()
+    (missing_git_proc / "workspace").symlink_to(dev_root)
+    (missing_git_proc / "workspace-git").mkdir()
+
+    symlink_git_proc = tmp_path / "proc_symlink_git"
+    symlink_git_proc.mkdir()
+    (symlink_git_proc / "workspace").symlink_to(dev_root)
+    (symlink_git_proc / "workspace-git").mkdir()
+    (symlink_git_proc / "workspace-git" / "beta").symlink_to(beta_git)
+
+    wrong_git_inode_proc = tmp_path / "proc_wrong_git_inode"
+    wrong_git_inode_proc.mkdir()
+    (wrong_git_inode_proc / "workspace").symlink_to(dev_root)
+    (wrong_git_inode_proc / "workspace-git" / "beta").mkdir(parents=True)
+
+    # 2. Fail-closed rollback cases for `cmd_on`:
+    on_failure_cases: list[tuple[FakeSystemctl, Path, tuple[str, ...], str]] = [
+        (FakeSystemctl(restart_rc=1), good_proc, ("on", "alpha"), "restart"),
+        (FakeSystemctl(start_funnel_rc=1), good_proc, ("on", "alpha"), "funnel start"),
+        (FakeSystemctl(main_pid="0"), good_proc, ("on", "alpha"), "MainPID"),
+        (FakeSystemctl(main_pid="not-a-pid"), good_proc, ("on", "alpha"), "MainPID"),
+        (FakeSystemctl(main_pid_rc=1), good_proc, ("on", "alpha"), "MainPID"),
+        (FakeSystemctl(), missing_proc, ("on", "alpha"), "verification failed"),
+        (FakeSystemctl(), leaf_symlink_proc, ("on", "alpha"), "not a real directory"),
+        (FakeSystemctl(), wrong_inode_proc, ("on", "alpha"), "inode mismatch"),
+        (FakeSystemctl(), missing_git_proc, ("on", "beta"), "git directory verification failed"),
+        (FakeSystemctl(), symlink_git_proc, ("on", "beta"), "not a real directory"),
+        (FakeSystemctl(), wrong_git_inode_proc, ("on", "beta"), "git directory inode mismatch"),
+    ]
+    for ctl, proc_dir, argv, expected_err in on_failure_cases:
+        rc, _, err = run_with(ctl, proc_dir, *argv)
+        assert rc == 1
+        assert expected_err in err
+        assert_rolled_back(ctl)
+
+    # 3. Fail-closed rollback cases for `cmd_drop`:
+    drop_failure_cases: list[tuple[FakeSystemctl, Path, str, str]] = [
+        (
+            FakeSystemctl(service_active=True, funnel_active=True, restart_rc=1),
+            good_proc,
+            "beta",
+            "restart",
+        ),
+        (
+            FakeSystemctl(service_active=True, funnel_active=True, start_funnel_rc=1),
+            good_proc,
+            "beta",
+            "funnel start",
+        ),
+        (
+            FakeSystemctl(service_active=True, funnel_active=True, main_pid="0"),
+            good_proc,
+            "beta",
+            "MainPID",
+        ),
+        (
+            FakeSystemctl(service_active=True, funnel_active=True),
+            wrong_inode_proc,
+            "beta",
+            "inode mismatch",
+        ),
+        (
+            FakeSystemctl(service_active=True, funnel_active=True),
+            wrong_git_inode_proc,
+            "alpha",
+            "git directory inode mismatch",
+        ),
+    ]
+    for ctl, proc_dir, slug_to_drop, expected_err in drop_failure_cases:
+        write_dropin_atomic(
+            dropin_path,
+            render_mounts_dropin(
+                [
+                    resolve_host_repo_mount(dev_root, "alpha"),
+                    resolve_host_repo_mount(dev_root, "beta"),
+                ]
+            ),
+        )
+        rc, _, err = run_with(ctl, proc_dir, "drop", slug_to_drop)
+        assert rc == 1
+        assert expected_err in err
+        assert_rolled_back(ctl)
+
+
+def test_cli_drop_inactive_service_fails_loudly_without_mutation(tmp_path: Path) -> None:
+    dev_root = tmp_path / "dev"
+    dev_root.mkdir()
+    (dev_root / "alpha").mkdir()
+    (dev_root / "beta").mkdir()
+    dropin_path = tmp_path / "run" / "apex-eyes.service.d" / "mounts.conf"
+    original_content = render_mounts_dropin(
+        [
+            resolve_host_repo_mount(dev_root, "alpha"),
+            resolve_host_repo_mount(dev_root, "beta"),
+        ]
+    )
+    write_dropin_atomic(dropin_path, original_content)
+
+    fake_ctl = FakeSystemctl(service_active=False, funnel_active=False)
+    out = io.StringIO()
+    err = io.StringIO()
+    rc = run_cli(
+        [
+            "--dev-root",
+            str(dev_root),
+            "--dropin-path",
+            str(dropin_path),
+            "drop",
+            "alpha",
+        ],
+        systemctl=fake_ctl,
+        stdout=out,
+        stderr=err,
+    )
+    assert rc == 1
+    assert "not active" in err.getvalue()
+    assert "apex-eyes off" in err.getvalue()
+    assert dropin_path.read_text(encoding="utf-8") == original_content
+    assert fake_ctl.calls == [["is-active", SERVICE_UNIT]]
+
+
+def test_cli_status_stale_mounts_when_service_inactive(tmp_path: Path) -> None:
+    dropin_path = tmp_path / "run" / "apex-eyes.service.d" / "mounts.conf"
+    write_dropin_atomic(
+        dropin_path,
+        render_mounts_dropin(
+            [
+                RepoMountSpec(slug="alpha", host_repo=Path("/srv/dev/alpha")),
+                RepoMountSpec(
+                    slug="beta",
+                    host_repo=Path("/srv/dev/beta"),
+                    host_git_dir=Path("/srv/dev/main/.git"),
+                ),
+            ]
+        ),
+    )
+
+    # Inactive service -> empty mounts, populated stale_mounts (JSON + text).
+    inactive_ctl = FakeSystemctl(service_active=False, funnel_active=False)
+    out_json = io.StringIO()
+    err_json = io.StringIO()
+    rc = run_cli(
+        ["--dropin-path", str(dropin_path), "status", "--json"],
+        systemctl=inactive_ctl,
+        stdout=out_json,
+        stderr=err_json,
+    )
+    assert rc == 0, err_json.getvalue()
+    payload = json.loads(out_json.getvalue())
+    assert payload["mounts"] == []
+    assert [m["slug"] for m in payload["stale_mounts"]] == ["alpha", "beta"]
+    assert payload["stale_mounts"][1]["host_git_dir"] == "/srv/dev/main/.git"
+
+    out_text = io.StringIO()
+    err_text = io.StringIO()
+    rc = run_cli(
+        ["--dropin-path", str(dropin_path), "status"],
+        systemctl=inactive_ctl,
+        stdout=out_text,
+        stderr=err_text,
+    )
+    assert rc == 0, err_text.getvalue()
+    text = out_text.getvalue()
+    assert "mounts:  (none)\n" in text
+    assert "stale mounts (service inactive; run 'apex-eyes off' to clear):" in text
+    assert "- alpha: /srv/dev/alpha" in text
+    assert "- beta: /srv/dev/beta [git: /srv/dev/main/.git]" in text
+
+    # Active service -> populated mounts, empty stale_mounts (JSON + text).
+    active_ctl = FakeSystemctl(service_active=True, funnel_active=False)
+    out_active = io.StringIO()
+    rc = run_cli(
+        ["--dropin-path", str(dropin_path), "status", "--json"],
+        systemctl=active_ctl,
+        stdout=out_active,
+        stderr=io.StringIO(),
+    )
+    assert rc == 0
+    active_payload = json.loads(out_active.getvalue())
+    assert [m["slug"] for m in active_payload["mounts"]] == ["alpha", "beta"]
+    assert active_payload["stale_mounts"] == []
+
+
+def test_install_sh_validate_uv_bin(tmp_path: Path) -> None:
+    install_sh = REPO_ROOT / "deploy/install.sh"
+
+    def run_validate(
+        target: str,
+        *,
+        python_bin: str = "/usr/bin/python3",
+        extra_env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        env = {"PATH": "/usr/bin:/bin", **(extra_env or {})}
+        return subprocess.run(  # noqa: S603
+            [
+                "/usr/bin/bash",
+                "-c",
+                f'source "{install_sh}" && PYTHON_BIN="$1" validate_uv_bin "$2"',
+                "bash",
+                python_bin,
+                target,
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # 1. Real /usr/bin/python3 rejections (non-root, symlink, relative, bad segments, missing).
+    real_file = tmp_path / "uv-real"
+    real_file.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    real_file.chmod(0o755)
+    real_symlink = tmp_path / "uv-link"
+    real_symlink.symlink_to(real_file)
+
+    for bad_path in (
+        "",
+        "uv",
+        "./uv",
+        "/usr/local/bin/",
+        "/usr/local/../bin/uv",
+        str(tmp_path / "missing-uv"),
+        str(real_file),
+        str(real_symlink),
+    ):
+        res = run_validate(bad_path)
+        assert res.returncode != 0, f"expected failure for {bad_path!r}"
+        assert res.stderr.strip()
+
+    # On a non-userns host where /usr/bin/true is visibly uid 0, verify real acceptance too.
+    if os.lstat("/usr/bin/true").st_uid == 0:
+        ok_real = run_validate("/usr/bin/true")
+        assert ok_real.returncode == 0, ok_real.stderr
+
+    # 2. Test-only PYTHON_BIN wrapper (no bypass in install.sh) simulating uid 0 in os.lstat
+    #    for tmp_path so every positive and negative root-owned branch is verified offline.
+    sim_root = tmp_path / "sim"
+    sim_root.mkdir()
+    sim_root.chmod(0o755)
+    good_dir = sim_root / "usr" / "local" / "bin"
+    good_dir.mkdir(parents=True)
+    for anc in (sim_root / "usr", sim_root / "usr" / "local", good_dir):
+        anc.chmod(0o755)
+    good_uv = good_dir / "uv"
+    good_uv.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    good_uv.chmod(0o755)
+
+    # Debian usrmerge-style root-owned ancestor symlink: sim/bin -> usr/local/bin
+    usrmerge_link = sim_root / "bin"
+    usrmerge_link.symlink_to("usr/local/bin")
+
+    # Root-owned leaf symlink -> must be rejected.
+    leaf_link = good_dir / "uv-symlink"
+    leaf_link.symlink_to(good_uv)
+
+    # Root-owned non-executable, group-writable, world-writable leaf files -> rejected.
+    non_exec = good_dir / "uv-noexec"
+    non_exec.write_text("#!/bin/sh\n", encoding="utf-8")
+    non_exec.chmod(0o644)
+
+    group_w = good_dir / "uv-gw"
+    group_w.write_text("#!/bin/sh\n", encoding="utf-8")
+    group_w.chmod(0o775)
+
+    world_w = good_dir / "uv-ww"
+    world_w.write_text("#!/bin/sh\n", encoding="utf-8")
+    world_w.chmod(0o757)
+
+    # Group-writable ancestor dir + root symlink pointing to writable dir -> rejected.
+    writable_anc = sim_root / "writable-dir"
+    writable_anc.mkdir()
+    writable_anc.chmod(0o775)
+    uv_in_writable = writable_anc / "uv"
+    uv_in_writable.write_text("#!/bin/sh\n", encoding="utf-8")
+    uv_in_writable.chmod(0o755)
+
+    link_to_writable = sim_root / "bad-link"
+    link_to_writable.symlink_to("writable-dir")
+
+    # Non-root ancestor dir -> rejected.
+    nonroot_anc = sim_root / "user-dir"
+    nonroot_anc.mkdir()
+    nonroot_anc.chmod(0o755)
+    uv_in_nonroot = nonroot_anc / "uv"
+    uv_in_nonroot.write_text("#!/bin/sh\n", encoding="utf-8")
+    uv_in_nonroot.chmod(0o755)
+
+    py_wrapper = tmp_path / "sim_python.py"
+    py_wrapper.write_text(
+        "#!/usr/bin/python3\n"
+        "import os, stat, sys\n"
+        "sim_root = os.environ['SIM_ROOT']\n"
+        "nonroot = {p for p in os.environ.get('SIM_NONROOT', '').split(':') if p}\n"
+        "real_lstat = os.lstat\n"
+        "def fake_lstat(path, *args, **kwargs):\n"
+        "    st = real_lstat(path, *args, **kwargs)\n"
+        "    p = os.fspath(path)\n"
+        "    if p in nonroot:\n"
+        "        uid = 1000\n"
+        "        mode = st.st_mode\n"
+        "    elif p == sim_root or p.startswith(sim_root + '/'):\n"
+        "        uid = 0\n"
+        "        mode = st.st_mode\n"
+        "    else:\n"
+        "        # Ancestors above sim_root (e.g. /tmp) treated as safe root-owned 0755 dirs.\n"
+        "        uid = 0\n"
+        "        mode = (stat.S_IFDIR | 0o755) if stat.S_ISDIR(st.st_mode) else st.st_mode\n"
+        "    return os.stat_result((\n"
+        "        mode, st.st_ino, st.st_dev, st.st_nlink, uid, 0,\n"
+        "        st.st_size, st.st_atime, st.st_mtime, st.st_ctime,\n"
+        "    ))\n"
+        "os.lstat = fake_lstat\n"
+        "argv = sys.argv[1:]\n"
+        "if argv and argv[0] == '-I':\n"
+        "    argv = argv[1:]\n"
+        "if argv and argv[0] == '-':\n"
+        "    code = sys.stdin.read()\n"
+        "    sys.argv = ['-', *argv[1:]]\n"
+        "    exec(compile(code, '<stdin>', 'exec'), {'__name__': '__main__'})\n"
+        "else:\n"
+        "    sys.exit('unexpected invocation')\n",
+        encoding="utf-8",
+    )
+    py_wrapper.chmod(0o755)
+
+    sim_env = {"SIM_ROOT": str(sim_root), "SIM_NONROOT": str(nonroot_anc)}
+
+    # Positive cases: direct root-owned 0755 file and via root-owned ancestor symlink.
+    for valid_path in (str(good_uv), str(usrmerge_link / "uv")):
+        ok_sim = run_validate(valid_path, python_bin=str(py_wrapper), extra_env=sim_env)
+        assert ok_sim.returncode == 0, f"{valid_path}: {ok_sim.stderr}"
+
+    # Negative cases under simulated root ownership:
+    for bad_path, expected_msg in (
+        (str(leaf_link), "not a symlink"),
+        (str(non_exec), "owner-executable"),
+        (str(group_w), "group- or world-writable"),
+        (str(world_w), "group- or world-writable"),
+        (str(uv_in_writable), "ancestor directory"),
+        (str(link_to_writable / "uv"), "ancestor directory"),
+        (str(uv_in_nonroot), "owned by root"),
+    ):
+        bad_sim = run_validate(bad_path, python_bin=str(py_wrapper), extra_env=sim_env)
+        assert bad_sim.returncode != 0, f"expected failure for {bad_path!r}"
+        assert expected_msg in bad_sim.stderr, f"{bad_path}: {bad_sim.stderr}"
+
+
+def test_install_sh_stage_source_tree(tmp_path: Path) -> None:
+    install_sh = REPO_ROOT / "deploy/install.sh"
+
+    def make_clean_source(root: Path) -> None:
+        (root / "deploy" / "systemd").mkdir(parents=True)
+        (root / "src" / "apex_eyes" / "__pycache__").mkdir(parents=True)
+        (root / "pyproject.toml").write_text("[project]\nname = 'apex-eyes'\n", encoding="utf-8")
+        (root / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+        (root / "README.md").write_text("# apex-eyes\n", encoding="utf-8")
+        (root / "deploy" / "apex-eyes.env.example").write_text("A=1\n", encoding="utf-8")
+        (root / "deploy" / "systemd" / "apex-eyes.service").write_text(
+            "[Service]\n", encoding="utf-8"
+        )
+        (root / "deploy" / "systemd" / "apex-eyes-funnel.service").write_text(
+            "[Service]\n", encoding="utf-8"
+        )
+        (root / "src" / "apex_eyes" / "__init__.py").write_text(
+            "__version__='0'\n", encoding="utf-8"
+        )
+        (root / "src" / "apex_eyes" / "__pycache__" / "x.pyc").write_bytes(b"pyc")
+        (root / "src" / "apex_eyes" / "junk.pyc").write_bytes(b"pyc")
+        (root / "src" / "apex_eyes" / "junk.pyo").write_bytes(b"pyo")
+
+    def run_stage(src: Path, dst: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(  # noqa: S603
+            [
+                "/usr/bin/bash",
+                "-c",
+                f'source "{install_sh}" && stage_source_tree "$1" "$2"',
+                "bash",
+                str(src),
+                str(dst),
+            ],
+            env={"PATH": "/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # 1. Clean tree copies required artifacts and skips __pycache__, *.pyc, *.pyo.
+    clean_src = tmp_path / "clean-src"
+    clean_dst = tmp_path / "clean-stage"
+    make_clean_source(clean_src)
+    clean_dst.mkdir()
+    ok = run_stage(clean_src, clean_dst)
+    assert ok.returncode == 0, ok.stderr
+    assert (clean_dst / "pyproject.toml").is_file()
+    assert (clean_dst / "uv.lock").is_file()
+    assert (clean_dst / "README.md").is_file()
+    assert (clean_dst / "deploy" / "apex-eyes.env.example").is_file()
+    assert (clean_dst / "deploy" / "systemd" / "apex-eyes.service").is_file()
+    assert (clean_dst / "deploy" / "systemd" / "apex-eyes-funnel.service").is_file()
+    assert (clean_dst / "src" / "apex_eyes" / "__init__.py").is_file()
+    assert not (clean_dst / "src" / "apex_eyes" / "__pycache__").exists()
+    assert not (clean_dst / "src" / "apex_eyes" / "junk.pyc").exists()
+    assert not (clean_dst / "src" / "apex_eyes" / "junk.pyo").exists()
+
+    # 2. Symlink at SOURCE_DIR root rejected.
+    sym_root = tmp_path / "sym-root"
+    sym_root.symlink_to(clean_src)
+    dst_root = tmp_path / "stage-root"
+    dst_root.mkdir()
+    res = run_stage(sym_root, dst_root)
+    assert res.returncode != 0
+    assert "symlink" in res.stderr
+
+    # 3. Symlink at top-level file, deploy unit file, nested src file, and FIFO in src rejected.
+    secret_file = tmp_path / "host-secret.txt"
+    secret_file.write_text("SECRET\n", encoding="utf-8")
+
+    for name, rel_target, kind in (
+        ("top-symlink", "pyproject.toml", "symlink"),
+        ("unit-symlink", "deploy/systemd/apex-eyes.service", "symlink"),
+        ("src-symlink", "src/apex_eyes/evil.py", "symlink"),
+        ("src-fifo", "src/apex_eyes/pipe", "fifo"),
+    ):
+        bad_src = tmp_path / f"src-{name}"
+        bad_dst = tmp_path / f"dst-{name}"
+        make_clean_source(bad_src)
+        bad_dst.mkdir()
+        target = bad_src / rel_target
+        if target.exists():
+            target.unlink()
+        if kind == "symlink":
+            target.symlink_to(secret_file)
+        else:
+            os.mkfifo(target)
+        res = run_stage(bad_src, bad_dst)
+        assert res.returncode != 0, f"expected failure for {name}"
+        assert res.stderr.strip()
+
+
+def test_install_sh_validate_public_origin_arg() -> None:
+    install_sh = REPO_ROOT / "deploy/install.sh"
+
+    def run_origin(origin: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(  # noqa: S603
+            [
+                "/usr/bin/bash",
+                "-c",
+                f'source "{install_sh}" && validate_public_origin_arg "$1"',
+                "bash",
+                origin,
+            ],
+            env={"PATH": "/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    for valid in (
+        "https://apex-mini.example.internal",
+        "http://127.0.0.1:8788",
+        "http://localhost:8788",
+        "http://[::1]:8788",
+    ):
+        ok = run_origin(valid)
+        assert ok.returncode == 0, f"{valid}: {ok.stderr}"
+
+    for invalid in (
+        "",
+        "https://<APEX_MINI_TS_FQDN>",
+        "https://example.com/",
+        "https://example.com:",
+        "https://example.com:080",
+        "https://example.com?",
+        "https://example.com#",
+        "HTTPS://example.com",
+        "https://exämple.com",
+        "https://bad_host.example",
+        "https://[fe80::1%eth0]",
+    ):
+        bad = run_origin(invalid)
+        assert bad.returncode != 0, f"expected failure for {invalid!r}"
+        assert bad.stderr.strip()
+
+
+def test_uninstall_sh_remove_service_user_and_group(tmp_path: Path) -> None:
+    uninstall_sh = REPO_ROOT / "deploy/uninstall.sh"
+
+    def run_remove(
+        *,
+        id_rc: int = 0,
+        getent_rc: int = 0,
+        userdel_rc: int = 0,
+        groupdel_rc: int = 0,
+    ) -> subprocess.CompletedProcess[str]:
+        bin_dir = tmp_path / f"bin-{id_rc}-{getent_rc}-{userdel_rc}-{groupdel_rc}"
+        if bin_dir.exists():
+            shutil.rmtree(bin_dir)
+        bin_dir.mkdir()
+        for name, rc in (
+            ("id", id_rc),
+            ("getent", getent_rc),
+            ("userdel", userdel_rc),
+            ("groupdel", groupdel_rc),
+        ):
+            script = bin_dir / name
+            script.write_text(f"#!/usr/bin/env bash\nexit {rc}\n", encoding="utf-8")
+            script.chmod(0o755)
+        return subprocess.run(  # noqa: S603
+            [
+                "/usr/bin/bash",
+                "-c",
+                f'source "{uninstall_sh}" && remove_service_user_and_group apexeyes',
+            ],
+            env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # Succeeds on rc 0 (removed), rc 6 (already absent), and when id/getent report absent.
+    assert run_remove(userdel_rc=0, groupdel_rc=0).returncode == 0
+    assert run_remove(userdel_rc=6, groupdel_rc=6).returncode == 0
+    assert run_remove(id_rc=1, getent_rc=2, userdel_rc=99, groupdel_rc=99).returncode == 0
+
+    # Fails loudly on non-0/non-6 exit codes (e.g. rc 8: user currently used by running process).
+    fail_user = run_remove(userdel_rc=8, groupdel_rc=0)
+    assert fail_user.returncode == 8
+    assert "userdel exit code 8" in fail_user.stderr
+
+    fail_group = run_remove(userdel_rc=0, groupdel_rc=8)
+    assert fail_group.returncode == 8
+    assert "groupdel exit code 8" in fail_group.stderr

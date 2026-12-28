@@ -38,8 +38,14 @@ WORKSPACE_GIT_PREFIX = "/workspace-git"
 
 _GITDIR_FILE_MAX_BYTES = 4_096
 _SYSTEMCTL_NOT_FOUND_RC = 5
-_SYSTEMD_FORBIDDEN_CHARS: frozenset[str] = frozenset({":", "'", '"', "\\"})
+_SYSTEMD_FORBIDDEN_CHARS: frozenset[str] = frozenset({":", "'", '"', "\\", "%"})
 _STATUS_PROPERTIES = "ActiveState,SubState,ActiveEnterTimestamp,RuntimeMaxUSec"
+
+ProcRootResolver = Callable[[int], Path]
+
+
+def _default_proc_root(pid: int) -> Path:
+    return Path("/proc") / str(pid) / "root"
 
 
 class CliError(RuntimeError):
@@ -53,6 +59,8 @@ class RepoMountSpec:
     slug: str
     host_repo: Path
     host_git_dir: Path | None = None
+    host_repo_id: tuple[int, int] | None = None
+    host_git_dir_id: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -210,19 +218,32 @@ def resolve_host_repo_mount(dev_root: Path, slug: str) -> RepoMountSpec:
     if resolved_repo.parent != canonical_dev_root or resolved_repo != repo_path:
         raise CliError(f"Repository path escaped dev root: {repo_path}")
     _validate_systemd_bind_path(resolved_repo, "host repository path")
+    host_repo_id = (repo_st.st_dev, repo_st.st_ino)
 
     git_entry = resolved_repo / ".git"
     try:
         git_st = os.lstat(git_entry)
     except FileNotFoundError:
-        return RepoMountSpec(slug=clean_slug, host_repo=resolved_repo, host_git_dir=None)
+        return RepoMountSpec(
+            slug=clean_slug,
+            host_repo=resolved_repo,
+            host_git_dir=None,
+            host_repo_id=host_repo_id,
+            host_git_dir_id=None,
+        )
     except OSError as exc:
         raise CliError(f"Unable to inspect {git_entry}: {exc.strerror}") from exc
 
     if stat.S_ISLNK(git_st.st_mode):
         raise CliError(f"Refusing symlinked .git entry in {resolved_repo}")
     if stat.S_ISDIR(git_st.st_mode):
-        return RepoMountSpec(slug=clean_slug, host_repo=resolved_repo, host_git_dir=None)
+        return RepoMountSpec(
+            slug=clean_slug,
+            host_repo=resolved_repo,
+            host_git_dir=None,
+            host_repo_id=host_repo_id,
+            host_git_dir_id=None,
+        )
     if not stat.S_ISREG(git_st.st_mode):
         raise CliError(f"Unsupported .git entry type in {resolved_repo}")
 
@@ -260,7 +281,22 @@ def resolve_host_repo_mount(dev_root: Path, slug: str) -> RepoMountSpec:
 
     _validate_systemd_bind_path(resolved_gitdir, "resolved gitdir")
     _validate_systemd_bind_path(host_git_dir, "host git directory")
-    return RepoMountSpec(slug=clean_slug, host_repo=resolved_repo, host_git_dir=host_git_dir)
+    try:
+        host_git_dir_st = os.lstat(host_git_dir)
+    except OSError as exc:
+        raise CliError(
+            f"Unable to inspect host git directory {host_git_dir}: {exc.strerror}"
+        ) from exc
+    if not stat.S_ISDIR(host_git_dir_st.st_mode):
+        raise CliError(f"Host git directory for {clean_slug!r} is not a real directory")
+    host_git_dir_id = (host_git_dir_st.st_dev, host_git_dir_st.st_ino)
+    return RepoMountSpec(
+        slug=clean_slug,
+        host_repo=resolved_repo,
+        host_git_dir=host_git_dir,
+        host_repo_id=host_repo_id,
+        host_git_dir_id=host_git_dir_id,
+    )
 
 
 def render_mounts_dropin(mounts: Sequence[RepoMountSpec]) -> str:
@@ -424,6 +460,95 @@ def _is_unit_active(systemctl: SystemctlRunner, unit: str) -> bool:
     return result.returncode == 0 and result.stdout.strip() == "active"
 
 
+def _query_service_main_pid(systemctl: SystemctlRunner) -> int:
+    result = _run_systemctl_checked(
+        systemctl,
+        ["show", "--property=MainPID", "--value", SERVICE_UNIT],
+    )
+    raw = result.stdout.strip()
+    try:
+        pid = int(raw)
+    except ValueError as exc:
+        raise CliError(f"Unable to parse MainPID for {SERVICE_UNIT}: {raw!r}") from exc
+    if pid <= 0:
+        raise CliError(f"Service {SERVICE_UNIT} does not have an active MainPID (got {pid})")
+    return pid
+
+
+def _verify_mounted_identities(
+    mounts: Sequence[RepoMountSpec],
+    main_pid: int,
+    *,
+    proc_root_resolver: ProcRootResolver,
+) -> None:
+    """Verify mounted sandbox directories match pre-validated host `(st_dev, st_ino)`."""
+    proc_root = proc_root_resolver(main_pid)
+    for mount in mounts:
+        if mount.host_repo_id is None:
+            raise CliError(
+                f"Missing pre-validated host inode identity for repository {mount.slug!r}"
+            )
+        mounted_repo = proc_root / "workspace" / mount.slug
+        try:
+            repo_st = os.lstat(mounted_repo)
+        except OSError as exc:
+            raise CliError(
+                f"Mounted repository verification failed for {mount.slug!r} "
+                f"({mounted_repo}): {exc.strerror or exc}"
+            ) from exc
+        if not stat.S_ISDIR(repo_st.st_mode):
+            raise CliError(
+                f"Mounted repository path for {mount.slug!r} is not a real directory: "
+                f"{mounted_repo}"
+            )
+        actual_repo_id = (repo_st.st_dev, repo_st.st_ino)
+        if actual_repo_id != mount.host_repo_id:
+            raise CliError(
+                f"Mounted repository inode mismatch for {mount.slug!r}: "
+                f"expected {mount.host_repo_id}, got {actual_repo_id}"
+            )
+
+        if mount.host_git_dir is not None:
+            if mount.host_git_dir_id is None:
+                raise CliError(
+                    f"Missing pre-validated host git dir inode identity for {mount.slug!r}"
+                )
+            mounted_git = proc_root / "workspace-git" / mount.slug
+            try:
+                git_st = os.lstat(mounted_git)
+            except OSError as exc:
+                raise CliError(
+                    f"Mounted git directory verification failed for {mount.slug!r} "
+                    f"({mounted_git}): {exc.strerror or exc}"
+                ) from exc
+            if not stat.S_ISDIR(git_st.st_mode):
+                raise CliError(
+                    f"Mounted git directory path for {mount.slug!r} is not a real directory: "
+                    f"{mounted_git}"
+                )
+            actual_git_id = (git_st.st_dev, git_st.st_ino)
+            if actual_git_id != mount.host_git_dir_id:
+                raise CliError(
+                    f"Mounted git directory inode mismatch for {mount.slug!r}: "
+                    f"expected {mount.host_git_dir_id}, got {actual_git_id}"
+                )
+
+
+def _rollback_session(dropin_path: Path, systemctl: SystemctlRunner) -> None:
+    """Fail-closed cleanup after a post-dropin lifecycle or mount-verification failure."""
+    for unit in (FUNNEL_UNIT, SERVICE_UNIT):
+        with contextlib.suppress(CliError):
+            _run_systemctl_checked(
+                systemctl,
+                ["stop", unit],
+                allowed_rcs=frozenset({0, _SYSTEMCTL_NOT_FOUND_RC}),
+            )
+    with contextlib.suppress(CliError):
+        remove_dropin(dropin_path)
+    with contextlib.suppress(CliError):
+        _run_systemctl_checked(systemctl, ["daemon-reload"])
+
+
 def _query_unit_status(systemctl: SystemctlRunner, unit: str) -> dict[str, str]:
     result = _run_systemctl_checked(
         systemctl,
@@ -491,6 +616,7 @@ def cmd_on(
     dropin_path: Path,
     systemctl: SystemctlRunner,
     out: TextIO,
+    proc_root_resolver: ProcRootResolver = _default_proc_root,
 ) -> int:
     if not slugs:
         raise CliError("At least one repository slug is required")
@@ -499,18 +625,24 @@ def cmd_on(
     dropin_content = render_mounts_dropin(mounts)
     write_dropin_atomic(dropin_path, dropin_content)
 
-    _run_systemctl_checked(systemctl, ["daemon-reload"])
-    _run_systemctl_checked(systemctl, ["restart", SERVICE_UNIT])
-    if no_funnel:
-        _run_systemctl_checked(
-            systemctl,
-            ["stop", FUNNEL_UNIT],
-            allowed_rcs=frozenset({0, _SYSTEMCTL_NOT_FOUND_RC}),
-        )
-        funnel_desc = "off (loopback only)"
-    else:
-        _run_systemctl_checked(systemctl, ["start", FUNNEL_UNIT])
-        funnel_desc = "active"
+    try:
+        _run_systemctl_checked(systemctl, ["daemon-reload"])
+        _run_systemctl_checked(systemctl, ["restart", SERVICE_UNIT])
+        main_pid = _query_service_main_pid(systemctl)
+        _verify_mounted_identities(mounts, main_pid, proc_root_resolver=proc_root_resolver)
+        if no_funnel:
+            _run_systemctl_checked(
+                systemctl,
+                ["stop", FUNNEL_UNIT],
+                allowed_rcs=frozenset({0, _SYSTEMCTL_NOT_FOUND_RC}),
+            )
+            funnel_desc = "off (loopback only)"
+        else:
+            _run_systemctl_checked(systemctl, ["start", FUNNEL_UNIT])
+            funnel_desc = "active"
+    except CliError:
+        _rollback_session(dropin_path, systemctl)
+        raise
 
     mounted_list = ", ".join(m.slug for m in mounts)
     git_slugs = [m.slug for m in mounts if m.host_git_dir is not None]
@@ -549,8 +681,13 @@ def cmd_drop(
     dropin_path: Path,
     systemctl: SystemctlRunner,
     out: TextIO,
+    proc_root_resolver: ProcRootResolver = _default_proc_root,
 ) -> int:
     clean_slug = _validate_slug_cli(slug)
+    if not _is_unit_active(systemctl, SERVICE_UNIT):
+        raise CliError(
+            f"{SERVICE_UNIT} is not active; run 'apex-eyes off' to clear stale mount config."
+        )
     active = read_active_mounts(dropin_path)
     active_slugs = [m.slug for m in active]
     if clean_slug not in active_slugs:
@@ -564,10 +701,18 @@ def cmd_drop(
     remaining_mounts = [resolve_host_repo_mount(dev_root, s) for s in remaining_slugs]
     write_dropin_atomic(dropin_path, render_mounts_dropin(remaining_mounts))
 
-    _run_systemctl_checked(systemctl, ["daemon-reload"])
-    _run_systemctl_checked(systemctl, ["restart", SERVICE_UNIT])
-    if funnel_was_active:
-        _run_systemctl_checked(systemctl, ["start", FUNNEL_UNIT])
+    try:
+        _run_systemctl_checked(systemctl, ["daemon-reload"])
+        _run_systemctl_checked(systemctl, ["restart", SERVICE_UNIT])
+        main_pid = _query_service_main_pid(systemctl)
+        _verify_mounted_identities(
+            remaining_mounts, main_pid, proc_root_resolver=proc_root_resolver
+        )
+        if funnel_was_active:
+            _run_systemctl_checked(systemctl, ["start", FUNNEL_UNIT])
+    except CliError:
+        _rollback_session(dropin_path, systemctl)
+        raise
 
     out.write(
         f"Dropped {clean_slug!r}; active repos=[{', '.join(remaining_slugs)}] "
@@ -585,12 +730,16 @@ def cmd_status(
 ) -> int:
     service_info = _query_unit_status(systemctl, SERVICE_UNIT)
     funnel_info = _query_unit_status(systemctl, FUNNEL_UNIT)
-    mounts = read_active_mounts(dropin_path)
+    configured_mounts = read_active_mounts(dropin_path)
+    service_active = service_info["active_state"] == "active"
+    active_mounts = configured_mounts if service_active else []
+    stale_mounts = [] if service_active else configured_mounts
 
     payload: dict[str, Any] = {
         "service": service_info,
         "funnel": funnel_info,
-        "mounts": [_mount_to_dict(m) for m in mounts],
+        "mounts": [_mount_to_dict(m) for m in active_mounts],
+        "stale_mounts": [_mount_to_dict(m) for m in stale_mounts],
     }
     if as_json:
         out.write(json.dumps(payload, indent=2) + "\n")
@@ -606,11 +755,16 @@ def cmd_status(
         f"since={funnel_info['active_enter_timestamp'] or 'n/a'} "
         f"max={funnel_info['runtime_max_usec'] or 'n/a'}\n"
     )
-    if not mounts:
+    if not active_mounts:
         out.write("mounts:  (none)\n")
     else:
         out.write("mounts:\n")
-        for mount in mounts:
+        for mount in active_mounts:
+            git_note = "" if mount.host_git_dir is None else f" [git: {mount.host_git_dir}]"
+            out.write(f"  - {mount.slug}: {mount.host_repo}{git_note}\n")
+    if stale_mounts:
+        out.write("stale mounts (service inactive; run 'apex-eyes off' to clear):\n")
+        for mount in stale_mounts:
             git_note = "" if mount.host_git_dir is None else f" [git: {mount.host_git_dir}]"
             out.write(f"  - {mount.slug}: {mount.host_repo}{git_note}\n")
     return 0
@@ -1155,12 +1309,14 @@ def run_cli(
     stdout: TextIO | None = None,
     stderr: TextIO | None = None,
     clock: Callable[[], float] | None = None,
+    proc_root_resolver: ProcRootResolver | None = None,
 ) -> int:
     """Parse arguments and execute an apex-eyes CLI command."""
     out = sys.stdout if stdout is None else stdout
     err = sys.stderr if stderr is None else stderr
     runner = SubprocessSystemctl() if systemctl is None else systemctl
     clock_fn = time.time if clock is None else clock
+    proc_resolver = _default_proc_root if proc_root_resolver is None else proc_root_resolver
 
     parser = _build_parser()
     try:
@@ -1177,6 +1333,7 @@ def run_cli(
                 dropin_path=args.dropin_path,
                 systemctl=runner,
                 out=out,
+                proc_root_resolver=proc_resolver,
             )
         if args.command == "drop":
             return cmd_drop(
@@ -1185,6 +1342,7 @@ def run_cli(
                 dropin_path=args.dropin_path,
                 systemctl=runner,
                 out=out,
+                proc_root_resolver=proc_resolver,
             )
         if args.command == "off":
             return cmd_off(
