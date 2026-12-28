@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
+import socket
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -11,8 +13,10 @@ from typing import Any
 
 import httpx
 import pytest
+import uvicorn
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from apex_eyes.__main__ import DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS, build_uvicorn_config
 from apex_eyes.app import SecurityHardeningMiddleware, create_app
 from apex_eyes.config import Settings
 from apex_eyes.storage import OAuthStore
@@ -89,12 +93,27 @@ def test_settings_rejects_non_loopback_and_invalid_values() -> None:
         Settings(rg_bin="   ")
     with pytest.raises(ValueError, match="git_bin"):
         Settings(git_bin="")
+    with pytest.raises(ValueError, match="body_read_timeout_seconds"):
+        Settings(body_read_timeout_seconds=0.0)
+    with pytest.raises(ValueError, match="body_read_timeout_seconds"):
+        Settings(body_read_timeout_seconds=math.nan)
+    with pytest.raises(ValueError, match="body_read_timeout_seconds"):
+        Settings(body_read_timeout_seconds=math.inf)
+    with pytest.raises(ValueError, match="auth_code_idempotency_seconds"):
+        Settings(auth_code_idempotency_seconds=-0.5)
+    with pytest.raises(ValueError, match="max_concurrent_shutdown_requests"):
+        Settings(max_concurrent_shutdown_requests=0)
+    with pytest.raises(ValueError, match="max_concurrent_subprocesses"):
+        Settings(max_concurrent_subprocesses=0)
 
     env_settings = Settings.from_env(
         {
             "APEX_EYES_HOST": "127.0.0.1",
             "APEX_EYES_PORT": "8788",
             "APEX_EYES_PUBLIC_ORIGIN": "https://apex-eyes.example",
+            "APEX_EYES_BODY_READ_TIMEOUT_SECONDS": "3.5",
+            "APEX_EYES_MAX_CONCURRENT_SHUTDOWN_REQUESTS": "6",
+            "APEX_EYES_MAX_CONCURRENT_SUBPROCESSES": "3",
             "APEX_EYES_WORKSPACE_ROOT": "/workspace-test",
             "APEX_EYES_WORKSPACE_GIT_ROOT": "/workspace-git-test",
             "APEX_EYES_RG_BIN": "/usr/bin/rg",
@@ -103,10 +122,16 @@ def test_settings_rejects_non_loopback_and_invalid_values() -> None:
     )
     assert "apex-eyes.example" in env_settings.allowed_hosts
     assert "127.0.0.1:8788" in env_settings.allowed_hosts
+    assert env_settings.body_read_timeout_seconds == 3.5
+    assert env_settings.max_concurrent_shutdown_requests == 6
+    assert env_settings.max_concurrent_subprocesses == 3
     assert env_settings.workspace_root == Path("/workspace-test")
     assert env_settings.workspace_git_root == Path("/workspace-git-test")
     assert env_settings.rg_bin == "/usr/bin/rg"
     assert env_settings.git_bin == "/usr/bin/git"
+
+    with pytest.raises(ValueError, match="APEX_EYES_BODY_READ_TIMEOUT_SECONDS"):
+        Settings.from_env({"APEX_EYES_BODY_READ_TIMEOUT_SECONDS": "nan"})
 
     override_settings = Settings.from_env(
         {
@@ -647,4 +672,306 @@ async def test_status_endpoint_auth_isolation_minimal_payload_and_host_checks(
             assert expired_resp.status_code == 401
             assert expired_resp.headers.get("cache-control") == "no-store"
     finally:
+        store.close()
+
+
+@pytest.mark.anyio
+async def test_slow_post_body_read_timeout_returns_408_and_releases_slot(tmp_path: Path) -> None:
+    settings = Settings(
+        db_path=tmp_path / "oauth.sqlite3",
+        body_read_timeout_seconds=0.1,
+        max_concurrent_requests=1,
+    )
+    store = OAuthStore(settings.db_path)
+    app = create_app(settings, store=store)
+
+    try:
+        sent_messages: list[Message] = []
+        stall = asyncio.Event()
+        sent_first_chunk = False
+
+        async def slow_receive() -> Message:
+            nonlocal sent_first_chunk
+            if not sent_first_chunk:
+                sent_first_chunk = True
+                return {"type": "http.request", "body": b"partial", "more_body": True}
+            await stall.wait()
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def capture_send(msg: Message) -> None:
+            sent_messages.append(msg)
+
+        await app(
+            {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "http",
+                "path": "/oauth/token",
+                "raw_path": b"/oauth/token",
+                "query_string": b"",
+                "headers": [
+                    (b"host", b"127.0.0.1:8788"),
+                    (b"content-length", b"100"),
+                ],
+            },
+            slow_receive,
+            capture_send,
+        )
+
+        assert int(sent_messages[0]["status"]) == 408
+        body = json.loads(bytes(sent_messages[1]["body"]).decode("utf-8"))
+        assert body["error"] == "request_timeout"
+
+        # Concurrency slot (max_concurrent_requests=1) must be released after 408 timeout.
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8788",
+        ) as http:
+            health = await http.get("/healthz")
+            assert health.status_code == 200
+    finally:
+        store.close()
+
+
+@pytest.mark.anyio
+async def test_shutdown_isolated_concurrency_cap_and_empty_body_enforcement(
+    tmp_path: Path,
+) -> None:
+    normal_entered = asyncio.Event()
+    normal_release = asyncio.Event()
+    shutdown_entered_count = 0
+    all_shutdowns_entered = asyncio.Event()
+    shutdown_release = asyncio.Event()
+
+    async def slow_inner(scope: Scope, receive: Receive, send: Send) -> None:
+        nonlocal shutdown_entered_count
+        _ = receive
+        if scope.get("method") == "POST" and scope.get("path") == "/shutdown":
+            shutdown_entered_count += 1
+            if shutdown_entered_count == 4:
+                all_shutdowns_entered.set()
+            await shutdown_release.wait()
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 200,
+                    "headers": [(b"content-type", b"application/json")],
+                }
+            )
+            await send(
+                {
+                    "type": "http.response.body",
+                    "body": b'{"status":"shutting_down"}',
+                    "more_body": False,
+                }
+            )
+            return
+
+        normal_entered.set()
+        await normal_release.wait()
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-type", b"application/json")],
+            }
+        )
+        await send({"type": "http.response.body", "body": b'{"ok":true}', "more_body": False})
+
+    settings = Settings(
+        db_path=tmp_path / "oauth.sqlite3",
+        max_concurrent_requests=1,
+        max_concurrent_shutdown_requests=4,
+    )
+    wrapped = SecurityHardeningMiddleware(slow_inner, settings=settings)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=wrapped),
+        base_url="http://127.0.0.1:8788",
+    ) as http:
+        # 1. Non-empty body and Transfer-Encoding rejected with 400 on POST /shutdown.
+        non_empty = await http.post("/shutdown", content=b"hello")
+        assert non_empty.status_code == 400
+        assert non_empty.json()["error"] == "bad_request"
+
+        async def chunked_empty() -> AsyncIterator[bytes]:
+            if False:
+                yield b""
+
+        chunked = await http.post("/shutdown", content=chunked_empty())
+        assert chunked.status_code == 400
+        assert chunked.json()["error"] == "bad_request"
+
+        # Streamed non-empty body without Content-Length or Transfer-Encoding -> 400.
+        raw_sent: list[Message] = []
+
+        async def raw_non_empty_receive() -> Message:
+            return {"type": "http.request", "body": b"x", "more_body": False}
+
+        async def raw_capture_send(msg: Message) -> None:
+            raw_sent.append(msg)
+
+        await wrapped(
+            {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "http",
+                "path": "/shutdown",
+                "raw_path": b"/shutdown",
+                "query_string": b"",
+                "headers": [(b"host", b"127.0.0.1:8788")],
+            },
+            raw_non_empty_receive,
+            raw_capture_send,
+        )
+        assert int(raw_sent[0]["status"]) == 400
+
+        # 2. Saturate normal concurrency cap (1) -> 2nd normal request gets 503.
+        normal_task = asyncio.create_task(http.get("/slow"))
+        await normal_entered.wait()
+        assert (await http.get("/slow")).status_code == 503
+
+        # 3. Isolated /shutdown cap allows 4 concurrent requests even while normal pool is full.
+        shutdown_tasks = [asyncio.create_task(http.post("/shutdown")) for _ in range(4)]
+        await asyncio.wait_for(all_shutdowns_entered.wait(), timeout=2.0)
+
+        # 5th concurrent POST /shutdown returns 503.
+        fifth_shutdown = await http.post("/shutdown")
+        assert fifth_shutdown.status_code == 503
+
+        shutdown_release.set()
+        normal_release.set()
+
+        shutdown_resps = await asyncio.gather(*shutdown_tasks)
+        assert [r.status_code for r in shutdown_resps] == [200, 200, 200, 200]
+        assert (await normal_task).status_code == 200
+
+
+@pytest.mark.anyio
+async def test_real_uvicorn_shutdown_exits_promptly_with_open_mcp_sse_stream(
+    tmp_path: Path,
+) -> None:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(16)
+    port = int(sock.getsockname()[1])
+
+    settings = Settings(
+        host="127.0.0.1",
+        port=port,
+        db_path=tmp_path / "oauth.sqlite3",
+        public_origin=f"http://127.0.0.1:{port}",
+    )
+    store = OAuthStore(settings.db_path)
+    created = store.create_client("SSE Client", ["https://client.example/cb"])
+    access_token, _ = store.issue_token(
+        token_type="access",
+        client_id=created.client.client_id,
+        ttl_seconds=3600,
+    )
+    kill_token, _ = store.issue_token(token_type="kill", label="sse-shutdown-test")
+
+    server_ref: list[uvicorn.Server] = []
+
+    def on_shutdown() -> None:
+        if server_ref:
+            server_ref[0].should_exit = True
+
+    app = create_app(settings, store=store, on_shutdown=on_shutdown)
+    config = build_uvicorn_config(app, settings)
+    assert config.timeout_graceful_shutdown == DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS == 2
+    assert config.proxy_headers is False
+    assert config.server_header is False
+
+    server = uvicorn.Server(config)
+    server_ref.append(server)
+
+    server_task = asyncio.create_task(server.serve(sockets=[sock]))
+    sse_task: asyncio.Task[None] | None = None
+    try:
+        for _ in range(100):
+            if server.started:
+                break
+            await asyncio.sleep(0.02)
+        assert server.started
+
+        base_url = f"http://127.0.0.1:{port}"
+        mcp_headers = {
+            "Authorization": f"Bearer {access_token}",
+            "Accept": "application/json, text/event-stream",
+            "Content-Type": "application/json",
+        }
+        async with httpx.AsyncClient(base_url=base_url, timeout=10.0) as http:
+            init_resp = await http.post(
+                "/mcp",
+                headers=mcp_headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": {"name": "sse-test", "version": "1.0.0"},
+                    },
+                },
+            )
+            assert init_resp.status_code == 200
+            session_id = init_resp.headers["mcp-session-id"]
+
+            notif_resp = await http.post(
+                "/mcp",
+                headers={**mcp_headers, "mcp-session-id": session_id},
+                json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+            )
+            assert notif_resp.status_code in {200, 202}
+
+            sse_open = asyncio.Event()
+
+            async def _hold_sse_stream() -> None:
+                try:
+                    async with http.stream(
+                        "GET",
+                        "/mcp",
+                        headers={
+                            "Authorization": f"Bearer {access_token}",
+                            "Accept": "text/event-stream",
+                            "mcp-session-id": session_id,
+                        },
+                    ) as resp:
+                        assert resp.status_code == 200
+                        assert "text/event-stream" in resp.headers.get("content-type", "")
+                        sse_open.set()
+                        async for _chunk in resp.aiter_bytes():
+                            pass
+                except (httpx.HTTPError, asyncio.CancelledError):
+                    pass
+
+            sse_task = asyncio.create_task(_hold_sse_stream())
+            await asyncio.wait_for(sse_open.wait(), timeout=3.0)
+
+            # With an active MCP SSE stream open, POST /shutdown must exit cleanly
+            # within timeout_graceful_shutdown (2s) instead of hanging indefinitely.
+            shut_resp = await http.post(
+                "/shutdown",
+                headers={"Authorization": f"Bearer {kill_token}"},
+            )
+            assert shut_resp.status_code == 200
+            assert shut_resp.json() == {"status": "shutting_down"}
+
+            await asyncio.wait_for(server_task, timeout=5.0)
+    finally:
+        if sse_task is not None and not sse_task.done():
+            sse_task.cancel()
+            await asyncio.gather(sse_task, return_exceptions=True)
+        if not server_task.done():
+            server.should_exit = True
+            server.force_exit = True
+            await asyncio.gather(server_task, return_exceptions=True)
+        sock.close()
         store.close()

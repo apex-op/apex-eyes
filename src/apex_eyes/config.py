@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import secrets
 from collections.abc import Mapping
@@ -14,6 +15,9 @@ LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost"})
 # Justified DoS/memory caps (see SPEC.md §5).
 DEFAULT_MAX_BODY_BYTES = 65_536  # 64 KiB cap on incoming HTTP payloads
 DEFAULT_MAX_CONCURRENT_REQUESTS = 32  # Bounded in-flight concurrency guard
+DEFAULT_BODY_READ_TIMEOUT_SECONDS = 5.0  # Bound slow-POST body reads against slot exhaustion
+DEFAULT_MAX_CONCURRENT_SHUTDOWN_REQUESTS = 4  # Isolated concurrency cap for POST /shutdown
+DEFAULT_MAX_CONCURRENT_SUBPROCESSES = 4  # Shared cap on concurrent git/rg subprocesses
 
 
 def validate_public_origin(origin: str) -> str:
@@ -68,6 +72,19 @@ def _parse_int_env(env: Mapping[str, str], key: str, default: int) -> int:
         raise ValueError(f"{key} must be an integer") from exc
 
 
+def _parse_float_env(env: Mapping[str, str], key: str, default: float) -> float:
+    raw = env.get(key)
+    if raw is None or raw == "":
+        return default
+    try:
+        parsed = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"{key} must be a finite number") from exc
+    if not math.isfinite(parsed):
+        raise ValueError(f"{key} must be a finite number")
+    return parsed
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
     """Validated immutable configuration for the apex-eyes daemon."""
@@ -79,11 +96,14 @@ class Settings:
     allowed_hosts: frozenset[str] = field(default_factory=frozenset)
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES
     max_concurrent_requests: int = DEFAULT_MAX_CONCURRENT_REQUESTS
+    body_read_timeout_seconds: float = DEFAULT_BODY_READ_TIMEOUT_SECONDS
+    max_concurrent_shutdown_requests: int = DEFAULT_MAX_CONCURRENT_SHUTDOWN_REQUESTS
+    max_concurrent_subprocesses: int = DEFAULT_MAX_CONCURRENT_SUBPROCESSES
     access_token_ttl_seconds: int = 3600
     refresh_token_ttl_seconds: int = 60 * 86400
     pairing_code_ttl_seconds: int = 120
     auth_code_ttl_seconds: int = 120
-    auth_code_idempotency_seconds: int = 5
+    auth_code_idempotency_seconds: float = 5.0
     pairing_max_failures: int = 5
     pairing_lockout_seconds: int = 900
     workspace_root: Path = Path("/workspace")
@@ -109,12 +129,19 @@ class Settings:
             raise ValueError("max_body_bytes must be positive")
         if self.max_concurrent_requests <= 0:
             raise ValueError("max_concurrent_requests must be positive")
+        if self.max_concurrent_shutdown_requests <= 0:
+            raise ValueError("max_concurrent_shutdown_requests must be positive")
+        if self.max_concurrent_subprocesses <= 0:
+            raise ValueError("max_concurrent_subprocesses must be positive")
+        for float_attr in ("body_read_timeout_seconds", "auth_code_idempotency_seconds"):
+            val = getattr(self, float_attr)
+            if not math.isfinite(val) or val <= 0:
+                raise ValueError(f"{float_attr} must be a finite positive number")
         for attr in (
             "access_token_ttl_seconds",
             "refresh_token_ttl_seconds",
             "pairing_code_ttl_seconds",
             "auth_code_ttl_seconds",
-            "auth_code_idempotency_seconds",
             "pairing_max_failures",
             "pairing_lockout_seconds",
         ):
@@ -172,6 +199,21 @@ class Settings:
             ),
             max_concurrent_requests=_parse_int_env(
                 source, "APEX_EYES_MAX_CONCURRENT_REQUESTS", DEFAULT_MAX_CONCURRENT_REQUESTS
+            ),
+            body_read_timeout_seconds=_parse_float_env(
+                source,
+                "APEX_EYES_BODY_READ_TIMEOUT_SECONDS",
+                DEFAULT_BODY_READ_TIMEOUT_SECONDS,
+            ),
+            max_concurrent_shutdown_requests=_parse_int_env(
+                source,
+                "APEX_EYES_MAX_CONCURRENT_SHUTDOWN_REQUESTS",
+                DEFAULT_MAX_CONCURRENT_SHUTDOWN_REQUESTS,
+            ),
+            max_concurrent_subprocesses=_parse_int_env(
+                source,
+                "APEX_EYES_MAX_CONCURRENT_SUBPROCESSES",
+                DEFAULT_MAX_CONCURRENT_SUBPROCESSES,
             ),
             workspace_root=Path(source.get("APEX_EYES_WORKSPACE_ROOT", "/workspace")),
             workspace_git_root=Path(source.get("APEX_EYES_WORKSPACE_GIT_ROOT", "/workspace-git")),

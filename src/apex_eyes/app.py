@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from collections.abc import AsyncIterator, Callable, Iterable
@@ -71,6 +72,7 @@ class SecurityHardeningMiddleware:
         self._app = app
         self._settings = settings
         self._in_flight = 0
+        self._shutdown_in_flight = 0
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -107,27 +109,41 @@ class SecurityHardeningMiddleware:
 
         method = str(scope.get("method", "GET")).upper()
         path = str(scope.get("path", ""))
-        exempt_concurrency = method == "POST" and path == "/shutdown"
+        is_shutdown = method == "POST" and path == "/shutdown"
 
         # 2. Bounded concurrency guard (fails fast with 503 when saturated).
-        # POST /shutdown is exempt so the emergency kill switch still works under saturation.
-        if not exempt_concurrency and self._in_flight >= self._settings.max_concurrent_requests:
-            await _send_json(
-                send,
-                {
-                    "error": "service_unavailable",
-                    "error_description": "Concurrent request limit exceeded",
-                },
-                status_code=503,
-            )
-            return
-
-        if not exempt_concurrency:
+        # POST /shutdown uses an isolated concurrency counter so the kill switch stays reachable
+        # under normal traffic saturation without allowing unbounded /shutdown flooding.
+        if is_shutdown:
+            if self._shutdown_in_flight >= self._settings.max_concurrent_shutdown_requests:
+                await _send_json(
+                    send,
+                    {
+                        "error": "service_unavailable",
+                        "error_description": "Concurrent shutdown request limit exceeded",
+                    },
+                    status_code=503,
+                )
+                return
+            self._shutdown_in_flight += 1
+        else:
+            if self._in_flight >= self._settings.max_concurrent_requests:
+                await _send_json(
+                    send,
+                    {
+                        "error": "service_unavailable",
+                        "error_description": "Concurrent request limit exceeded",
+                    },
+                    status_code=503,
+                )
+                return
             self._in_flight += 1
+
         try:
             # 3. Request body cap on both Content-Length and streamed/chunked payloads.
             content_lengths = _get_header_values(headers, b"content-length")
             has_content_length = len(content_lengths) > 0
+            declared_length: int | None = None
             if len(content_lengths) > 1:
                 await _send_json(
                     send,
@@ -161,7 +177,33 @@ class SecurityHardeningMiddleware:
                         status_code=400,
                     )
                     return
-                if declared_length > self._settings.max_body_bytes:
+
+            has_transfer_encoding = len(_get_header_values(headers, b"transfer-encoding")) > 0
+
+            if is_shutdown:
+                if has_transfer_encoding:
+                    await _send_json(
+                        send,
+                        {
+                            "error": "bad_request",
+                            "error_description": "POST /shutdown does not accept Transfer-Encoding",
+                        },
+                        status_code=400,
+                    )
+                    return
+                if declared_length is not None and declared_length > 0:
+                    await _send_json(
+                        send,
+                        {
+                            "error": "bad_request",
+                            "error_description": "POST /shutdown must have an empty body",
+                        },
+                        status_code=400,
+                    )
+                    return
+                effective_body_limit = 0
+            else:
+                if declared_length is not None and declared_length > self._settings.max_body_bytes:
                     await _send_json(
                         send,
                         {
@@ -171,36 +213,62 @@ class SecurityHardeningMiddleware:
                         status_code=413,
                     )
                     return
+                effective_body_limit = self._settings.max_body_bytes
 
-            has_transfer_encoding = len(_get_header_values(headers, b"transfer-encoding")) > 0
             inner_receive = receive
 
             if has_content_length or has_transfer_encoding or method in _BODY_METHODS:
                 chunks: list[bytes] = []
                 total_bytes = 0
-                while True:
-                    message = await receive()
-                    msg_type = message.get("type")
-                    if msg_type == "http.disconnect":
-                        return
-                    if msg_type != "http.request":
-                        continue
-                    chunk = bytes(message.get("body", b""))
-                    total_bytes += len(chunk)
-                    if total_bytes > self._settings.max_body_bytes:
-                        await _send_json(
-                            send,
-                            {
-                                "error": "payload_too_large",
-                                "error_description": "Request body exceeds maximum allowed size",
-                            },
-                            status_code=413,
-                        )
-                        return
-                    if chunk:
-                        chunks.append(chunk)
-                    if not message.get("more_body", False):
-                        break
+                try:
+                    async with asyncio.timeout(self._settings.body_read_timeout_seconds):
+                        while True:
+                            message = await receive()
+                            msg_type = message.get("type")
+                            if msg_type == "http.disconnect":
+                                return
+                            if msg_type != "http.request":
+                                continue
+                            chunk = bytes(message.get("body", b""))
+                            total_bytes += len(chunk)
+                            if total_bytes > effective_body_limit:
+                                if is_shutdown:
+                                    await _send_json(
+                                        send,
+                                        {
+                                            "error": "bad_request",
+                                            "error_description": (
+                                                "POST /shutdown must have an empty body"
+                                            ),
+                                        },
+                                        status_code=400,
+                                    )
+                                else:
+                                    await _send_json(
+                                        send,
+                                        {
+                                            "error": "payload_too_large",
+                                            "error_description": (
+                                                "Request body exceeds maximum allowed size"
+                                            ),
+                                        },
+                                        status_code=413,
+                                    )
+                                return
+                            if chunk:
+                                chunks.append(chunk)
+                            if not message.get("more_body", False):
+                                break
+                except TimeoutError:
+                    await _send_json(
+                        send,
+                        {
+                            "error": "request_timeout",
+                            "error_description": "Timed out reading request body",
+                        },
+                        status_code=408,
+                    )
+                    return
 
                 buffered_body = b"".join(chunks)
                 body_replayed = False
@@ -232,7 +300,9 @@ class SecurityHardeningMiddleware:
 
             await self._app(scope, inner_receive, safe_send)
         finally:
-            if not exempt_concurrency:
+            if is_shutdown:
+                self._shutdown_in_flight -= 1
+            else:
                 self._in_flight -= 1
 
 
@@ -250,7 +320,9 @@ class _AuthenticatedMcpEndpoint:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         headers: list[tuple[bytes, bytes]] = list(scope.get("headers", ()))
         token = _extract_bearer_token(headers)
-        record = self._store.verify_token(token) if token is not None else None
+        record = (
+            await asyncio.to_thread(self._store.verify_token, token) if token is not None else None
+        )
         if record is None or record.token_type is not TokenKind.ACCESS:
             await _send_json(
                 send,
@@ -265,7 +337,7 @@ class _AuthenticatedMcpEndpoint:
         await self._mcp_app(scope, receive, send)
 
 
-def _require_kill_token(request: Request, store: OAuthStore) -> JSONResponse | None:
+async def _require_kill_token(request: Request, store: OAuthStore) -> JSONResponse | None:
     """Enforce dedicated kill-only bearer auth, returning an error response on failure."""
     token = _extract_bearer_token(request.headers.raw)
     if token is None:
@@ -274,7 +346,7 @@ def _require_kill_token(request: Request, store: OAuthStore) -> JSONResponse | N
             status_code=401,
             headers={"Cache-Control": "no-store"},
         )
-    record = store.verify_token(token)
+    record = await asyncio.to_thread(store.verify_token, token)
     if record is None:
         return JSONResponse(
             {"error": "unauthorized", "error_description": "Invalid or revoked token"},
@@ -322,10 +394,11 @@ def create_app(
         )
 
     async def status(request: Request) -> JSONResponse:
-        auth_error = _require_kill_token(request, oauth_store)
+        auth_error = await _require_kill_token(request, oauth_store)
         if auth_error is not None:
             return auth_error
-        repos = [repo.slug for repo in list_mounted_repos(settings)]
+        mounted = await asyncio.to_thread(list_mounted_repos, settings)
+        repos = [repo.slug for repo in mounted]
         return JSONResponse(
             {"active": True, "repos": repos},
             status_code=200,
@@ -333,7 +406,7 @@ def create_app(
         )
 
     async def shutdown(request: Request) -> JSONResponse:
-        auth_error = _require_kill_token(request, oauth_store)
+        auth_error = await _require_kill_token(request, oauth_store)
         if auth_error is not None:
             return auth_error
         background = BackgroundTask(on_shutdown) if on_shutdown is not None else None
@@ -358,6 +431,7 @@ def create_app(
             async with mcp_server.session_manager.run():
                 yield
         finally:
+            oauth_service.close()
             if owns_store:
                 oauth_store.close()
 

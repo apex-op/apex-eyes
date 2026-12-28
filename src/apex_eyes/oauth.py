@@ -33,6 +33,7 @@ logger = logging.getLogger("apex_eyes.oauth")
 
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 _CSRF_TTL_SECONDS = 600  # 10m validity window for the pairing HTML form
+DEFAULT_MAX_CONCURRENT_SCRYPT = 2  # Bound CPU/memory under scrypt verification bursts
 
 _NO_STORE_HEADERS: dict[str, str] = {
     "Cache-Control": "no-store",
@@ -198,17 +199,49 @@ class OAuthService:
         store: OAuthStore,
         *,
         clock: Callable[[], float] = time.time,
+        max_concurrent_scrypt: int = DEFAULT_MAX_CONCURRENT_SCRYPT,
     ) -> None:
+        if max_concurrent_scrypt <= 0:
+            raise ValueError("max_concurrent_scrypt must be positive")
         self._settings = settings
         self._store = store
         self._clock = clock
+        self._scrypt_semaphore = asyncio.Semaphore(max_concurrent_scrypt)
         self._code_locks: dict[str, asyncio.Lock] = {}
         self._exchange_cache: dict[tuple[str, str, str, str], _CachedTokenExchange] = {}
+        self._exchange_timers: dict[tuple[str, str, str, str], asyncio.TimerHandle] = {}
+
+    def close(self) -> None:
+        """Cancel pending exchange-cache timers and scrub cached plaintext tokens."""
+        for timer in self._exchange_timers.values():
+            timer.cancel()
+        self._exchange_timers.clear()
+        self._exchange_cache.clear()
+        self._code_locks.clear()
+
+    def _cleanup_idle_lock(self, code_hash: str, lock: asyncio.Lock) -> None:
+        if (
+            self._code_locks.get(code_hash) is lock
+            and not lock.locked()
+            and not any(k[0] == code_hash for k in self._exchange_cache)
+        ):
+            del self._code_locks[code_hash]
+
+    def _evict_exchange_entry(self, cache_key: tuple[str, str, str, str]) -> None:
+        self._exchange_timers.pop(cache_key, None)
+        self._exchange_cache.pop(cache_key, None)
+        code_hash = cache_key[0]
+        lock = self._code_locks.get(code_hash)
+        if lock is not None:
+            self._cleanup_idle_lock(code_hash, lock)
 
     def _prune_exchange_cache(self, now: float) -> None:
         expired_keys = [k for k, entry in self._exchange_cache.items() if entry.expires_at <= now]
         for key in expired_keys:
             del self._exchange_cache[key]
+            timer = self._exchange_timers.pop(key, None)
+            if timer is not None:
+                timer.cancel()
         active_code_hashes = {k[0] for k in self._exchange_cache}
         stale_locks = [
             code_hash
@@ -257,7 +290,7 @@ class OAuthService:
             status_code=404,
         )
 
-    def _validate_authorize_params(
+    async def _validate_authorize_params(
         self,
         *,
         client_id: str,
@@ -267,7 +300,7 @@ class OAuthService:
         code_challenge_method: str,
     ) -> tuple[ClientRecord | None, HTMLResponse | None]:
         # Local static lookup only; never treat URL client_id as CIMD or make outbound calls.
-        client = self._store.get_client(client_id)
+        client = await asyncio.to_thread(self._store.get_client, client_id)
         if client is None or not client.is_active:
             logger.warning(
                 "Rejected OAuth authorize request: reason=unknown_or_revoked_client "
@@ -320,7 +353,7 @@ class OAuthService:
         code_challenge = params.get("code_challenge", "")
         code_challenge_method = params.get("code_challenge_method", "")
 
-        client, error_resp = self._validate_authorize_params(
+        client, error_resp = await self._validate_authorize_params(
             client_id=client_id,
             redirect_uri=redirect_uri,
             response_type=response_type,
@@ -366,7 +399,7 @@ class OAuthService:
         csrf_token = _form_str(form, "csrf_token")
         pairing_code = _form_str(form, "pairing_code").strip()
 
-        client, error_resp = self._validate_authorize_params(
+        client, error_resp = await self._validate_authorize_params(
             client_id=client_id,
             redirect_uri=redirect_uri,
             response_type=response_type,
@@ -392,7 +425,8 @@ class OAuthService:
                 status_code=403,
             )
 
-        pairing_result = self._store.consume_pairing_code(
+        pairing_result = await asyncio.to_thread(
+            self._store.consume_pairing_code,
             pairing_code,
             max_failures=self._settings.pairing_max_failures,
             lockout_seconds=self._settings.pairing_lockout_seconds,
@@ -412,7 +446,8 @@ class OAuthService:
                 status_code=403,
             )
 
-        auth_code = self._store.create_auth_code(
+        auth_code = await asyncio.to_thread(
+            self._store.create_auth_code,
             client_id=client.client_id,
             redirect_uri=redirect_uri,
             code_challenge=code_challenge,
@@ -427,7 +462,7 @@ class OAuthService:
         target = _append_query_params(redirect_uri, callback_params)
         return RedirectResponse(url=target, status_code=302, headers=_NO_STORE_HEADERS)
 
-    def _authenticate_token_client(
+    async def _authenticate_token_client(
         self, request: Request, form: FormData
     ) -> tuple[ClientRecord | None, JSONResponse | None]:
         auth_headers = request.headers.getlist("authorization")
@@ -488,7 +523,10 @@ class OAuthService:
                 extra_headers={"WWW-Authenticate": 'Basic realm="apex-eyes"'},
             )
 
-        client = self._store.verify_client_credentials(client_id, client_secret)
+        async with self._scrypt_semaphore:
+            client = await asyncio.to_thread(
+                self._store.verify_client_credentials, client_id, client_secret
+            )
         if client is None:
             return None, _json_response(
                 {
@@ -519,44 +557,60 @@ class OAuthService:
         verifier_hash = sha256_hex(code_verifier)
         cache_key = (code_hash, client.client_id, verifier_hash, redirect_uri)
         lock = self._code_locks.setdefault(code_hash, asyncio.Lock())
+        loop = asyncio.get_running_loop()
+        cached_stored = False
 
-        async with lock:
-            now = self._clock()
-            self._prune_exchange_cache(now)
-            cached = self._exchange_cache.get(cache_key)
-            if cached is not None and cached.expires_at > now:
-                return _json_response(dict(cached.payload), status_code=200)
+        try:
+            async with lock:
+                now = self._clock()
+                self._prune_exchange_cache(now)
+                cached = self._exchange_cache.get(cache_key)
+                if cached is not None and cached.expires_at > now:
+                    cached_stored = True
+                    return _json_response(dict(cached.payload), status_code=200)
 
-            issued = self._store.exchange_auth_code(
-                code=code,
-                client_id=client.client_id,
-                redirect_uri=redirect_uri,
-                code_verifier=code_verifier,
-                access_ttl_seconds=self._settings.access_token_ttl_seconds,
-                refresh_ttl_seconds=self._settings.refresh_token_ttl_seconds,
-            )
-            if issued is None:
-                return _json_response(
-                    {
-                        "error": "invalid_grant",
-                        "error_description": (
-                            "Authorization code is invalid, expired, or mismatched"
-                        ),
-                    },
-                    status_code=400,
+                issued = await asyncio.to_thread(
+                    self._store.exchange_auth_code,
+                    code=code,
+                    client_id=client.client_id,
+                    redirect_uri=redirect_uri,
+                    code_verifier=code_verifier,
+                    access_ttl_seconds=self._settings.access_token_ttl_seconds,
+                    refresh_ttl_seconds=self._settings.refresh_token_ttl_seconds,
                 )
+                if issued is None:
+                    return _json_response(
+                        {
+                            "error": "invalid_grant",
+                            "error_description": (
+                                "Authorization code is invalid, expired, or mismatched"
+                            ),
+                        },
+                        status_code=400,
+                    )
 
-            payload: dict[str, Any] = {
-                "access_token": issued.access_token,
-                "token_type": "Bearer",
-                "expires_in": self._settings.access_token_ttl_seconds,
-                "refresh_token": issued.refresh_token,
-            }
-            self._exchange_cache[cache_key] = _CachedTokenExchange(
-                payload=payload,
-                expires_at=now + self._settings.auth_code_idempotency_seconds,
-            )
-            return _json_response(dict(payload), status_code=200)
+                payload: dict[str, Any] = {
+                    "access_token": issued.access_token,
+                    "token_type": "Bearer",
+                    "expires_in": self._settings.access_token_ttl_seconds,
+                    "refresh_token": issued.refresh_token,
+                }
+                ttl = float(self._settings.auth_code_idempotency_seconds)
+                self._exchange_cache[cache_key] = _CachedTokenExchange(
+                    payload=payload,
+                    expires_at=now + ttl,
+                )
+                old_timer = self._exchange_timers.pop(cache_key, None)
+                if old_timer is not None:
+                    old_timer.cancel()
+                self._exchange_timers[cache_key] = loop.call_later(
+                    ttl, self._evict_exchange_entry, cache_key
+                )
+                cached_stored = True
+                return _json_response(dict(payload), status_code=200)
+        finally:
+            if not cached_stored:
+                loop.call_soon(self._cleanup_idle_lock, code_hash, lock)
 
     async def _handle_refresh_token_grant(
         self, client: ClientRecord, form: FormData
@@ -571,7 +625,7 @@ class OAuthService:
                 status_code=400,
             )
 
-        record = self._store.verify_token(refresh_token)
+        record = await asyncio.to_thread(self._store.verify_token, refresh_token)
         if (
             record is None
             or record.token_type is not TokenKind.REFRESH
@@ -586,7 +640,8 @@ class OAuthService:
             )
 
         if client.rotate_refresh_tokens:
-            rotated = self._store.rotate_refresh_token(
+            rotated = await asyncio.to_thread(
+                self._store.rotate_refresh_token,
                 record.token_hash,
                 client_id=client.client_id,
                 refresh_ttl_seconds=self._settings.refresh_token_ttl_seconds,
@@ -603,7 +658,8 @@ class OAuthService:
         else:
             returned_refresh_token = refresh_token
 
-        access_token, _ = self._store.issue_token(
+        access_token, _ = await asyncio.to_thread(
+            self._store.issue_token,
             token_type=TokenKind.ACCESS,
             client_id=client.client_id,
             ttl_seconds=self._settings.access_token_ttl_seconds,
@@ -629,7 +685,7 @@ class OAuthService:
                 },
                 status_code=400,
             )
-        client, auth_error = self._authenticate_token_client(request, form)
+        client, auth_error = await self._authenticate_token_client(request, form)
         if auth_error is not None or client is None:
             return auth_error or _json_response({"error": "invalid_client"}, status_code=401)
 

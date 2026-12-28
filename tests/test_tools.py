@@ -479,6 +479,7 @@ async def test_git_status_truncated_stdout_drops_partial_line_and_succeeds(
         *,
         timeout_seconds: float = 5.0,
         max_stdout_bytes: int = 262_144,
+        semaphore: asyncio.Semaphore | None = None,
     ) -> GitCommandResult:
         if args and args[0] == "status":
             return await real_runner(
@@ -487,6 +488,7 @@ async def test_git_status_truncated_stdout_drops_partial_line_and_succeeds(
                 args,
                 timeout_seconds=timeout_seconds,
                 max_stdout_bytes=220,
+                semaphore=semaphore,
             )
         return await real_runner(
             s,
@@ -494,6 +496,7 @@ async def test_git_status_truncated_stdout_drops_partial_line_and_succeeds(
             args,
             timeout_seconds=timeout_seconds,
             max_stdout_bytes=max_stdout_bytes,
+            semaphore=semaphore,
         )
 
     monkeypatch.setattr(tools_mod, "run_git_readonly", _capped_runner)
@@ -513,6 +516,7 @@ async def test_git_status_truncated_stdout_drops_partial_line_and_succeeds(
         *,
         timeout_seconds: float = 5.0,
         max_stdout_bytes: int = 262_144,
+        semaphore: asyncio.Semaphore | None = None,
     ) -> GitCommandResult:
         if args and args[0] == "status":
             return GitCommandResult(
@@ -527,6 +531,7 @@ async def test_git_status_truncated_stdout_drops_partial_line_and_succeeds(
             args,
             timeout_seconds=timeout_seconds,
             max_stdout_bytes=max_stdout_bytes,
+            semaphore=semaphore,
         )
 
     monkeypatch.setattr(tools_mod, "run_git_readonly", _midline_blocked_runner)

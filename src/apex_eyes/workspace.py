@@ -8,7 +8,7 @@ import errno
 import os
 import re
 import stat
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -246,12 +246,14 @@ def resolve_git_context(settings: Settings, repo: MountedRepo) -> GitContext | N
     return None
 
 
-async def _read_stream_bounded(
+async def read_stream_bounded(
     stream: asyncio.StreamReader | None,
     max_bytes: int,
     *,
-    on_truncate: object | None = None,
+    on_truncate: Callable[[], object] | None = None,
+    drain_to_eof: bool = False,
 ) -> tuple[bytes, bool]:
+    """Read up to `max_bytes` from `stream`, optionally draining remaining bytes to EOF."""
     if stream is None:
         return b"", False
     chunks: list[bytes] = []
@@ -261,28 +263,33 @@ async def _read_stream_bounded(
         chunk = await stream.read(16_384)
         if not chunk:
             break
+        if truncated:
+            continue
         remaining = max_bytes - total
         if len(chunk) > remaining:
             if remaining > 0:
                 chunks.append(chunk[:remaining])
+                total += remaining
             truncated = True
-            if callable(on_truncate):
+            if on_truncate is not None:
                 on_truncate()
-            break
+            if not drain_to_eof:
+                break
+            continue
         chunks.append(chunk)
         total += len(chunk)
     return b"".join(chunks), truncated
 
 
-async def run_git_readonly(
+async def _run_git_readonly_unlocked(
     settings: Settings,
     git_ctx: GitContext,
     args: Sequence[str],
     *,
-    timeout_seconds: float = DEFAULT_GIT_TIMEOUT_SECONDS,
-    max_stdout_bytes: int = DEFAULT_GIT_MAX_STDOUT_BYTES,
+    timeout_seconds: float,
+    max_stdout_bytes: int,
 ) -> GitCommandResult:
-    """Execute a lock-free, hook/fsmonitor/protocol-disabled read-only git command."""
+    """Spawn and collect a lock-free read-only git command without semaphore acquisition."""
     cmd: list[str] = [
         settings.git_bin,
         "--no-optional-locks",
@@ -352,10 +359,10 @@ async def run_git_readonly(
                 proc.kill()
 
     stdout_task = asyncio.create_task(
-        _read_stream_bounded(proc.stdout, max_stdout_bytes, on_truncate=_kill_proc)
+        read_stream_bounded(proc.stdout, max_stdout_bytes, on_truncate=_kill_proc)
     )
     stderr_task = asyncio.create_task(
-        _read_stream_bounded(proc.stderr, DEFAULT_GIT_MAX_STDERR_BYTES)
+        read_stream_bounded(proc.stderr, DEFAULT_GIT_MAX_STDERR_BYTES, drain_to_eof=True)
     )
 
     try:
@@ -393,14 +400,52 @@ async def run_git_readonly(
     )
 
 
-async def resolve_branch(settings: Settings, repo: MountedRepo) -> str:
+async def run_git_readonly(
+    settings: Settings,
+    git_ctx: GitContext,
+    args: Sequence[str],
+    *,
+    timeout_seconds: float = DEFAULT_GIT_TIMEOUT_SECONDS,
+    max_stdout_bytes: int = DEFAULT_GIT_MAX_STDOUT_BYTES,
+    semaphore: asyncio.Semaphore | None = None,
+) -> GitCommandResult:
+    """Execute a lock-free, hook/fsmonitor/protocol-disabled read-only git command."""
+    if semaphore is not None:
+        async with semaphore:
+            return await _run_git_readonly_unlocked(
+                settings,
+                git_ctx,
+                args,
+                timeout_seconds=timeout_seconds,
+                max_stdout_bytes=max_stdout_bytes,
+            )
+    return await _run_git_readonly_unlocked(
+        settings,
+        git_ctx,
+        args,
+        timeout_seconds=timeout_seconds,
+        max_stdout_bytes=max_stdout_bytes,
+    )
+
+
+async def resolve_branch(
+    settings: Settings,
+    repo: MountedRepo,
+    *,
+    semaphore: asyncio.Semaphore | None = None,
+) -> str:
     """Resolve current branch name, `detached@<short-sha>`, or `none` for non-git repos."""
-    git_ctx = resolve_git_context(settings, repo)
+    git_ctx = await asyncio.to_thread(resolve_git_context, settings, repo)
     if git_ctx is None:
         return "none"
 
     try:
-        sym = await run_git_readonly(settings, git_ctx, ["symbolic-ref", "--short", "-q", "HEAD"])
+        sym = await run_git_readonly(
+            settings,
+            git_ctx,
+            ["symbolic-ref", "--short", "-q", "HEAD"],
+            semaphore=semaphore,
+        )
     except WorkspaceError:
         return "none"
 
@@ -408,7 +453,12 @@ async def resolve_branch(settings: Settings, repo: MountedRepo) -> str:
         return sym.stdout.strip().splitlines()[0]
 
     try:
-        rev = await run_git_readonly(settings, git_ctx, ["rev-parse", "--short", "HEAD"])
+        rev = await run_git_readonly(
+            settings,
+            git_ctx,
+            ["rev-parse", "--short", "HEAD"],
+            semaphore=semaphore,
+        )
     except WorkspaceError:
         return "none"
 

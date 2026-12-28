@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import os
 import sqlite3
+import stat
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -231,3 +234,237 @@ def test_token_type_structural_invariants(tmp_path: Path) -> None:
             store.issue_token(token_type="refresh", client_id=None, ttl_seconds=60)
         with pytest.raises(ValueError, match="must not be bound to a client_id"):
             store.issue_token(token_type="kill", client_id=created.client.client_id)
+
+
+def test_sqlite_permissions_hardening_and_symlink_rejection(tmp_path: Path) -> None:
+    parent = tmp_path / "private_state"
+    parent.mkdir(mode=0o755)
+    os.chmod(parent, 0o755)  # noqa: S103 - intentionally permissive before OAuthStore tightens it
+    db_path = parent / "oauth.sqlite3"
+    db_path.write_bytes(b"")
+    os.chmod(db_path, 0o644)
+
+    with OAuthStore(db_path) as store:
+        store.create_pairing_code(ttl_seconds=60)
+        assert stat.S_IMODE(parent.stat().st_mode) == 0o700
+        assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
+        wal_path = Path(f"{db_path}-wal")
+        shm_path = Path(f"{db_path}-shm")
+        assert wal_path.exists()
+        assert stat.S_IMODE(wal_path.stat().st_mode) == 0o600
+        if shm_path.exists():
+            assert stat.S_IMODE(shm_path.stat().st_mode) == 0o600
+
+    # Symlinked DB path must be rejected before sqlite3.connect.
+    real_target = tmp_path / "target.sqlite3"
+    real_target.write_bytes(b"")
+    symlink_db = tmp_path / "link.sqlite3"
+    symlink_db.symlink_to(real_target)
+    with pytest.raises(RuntimeError, match="symlinked database path"):
+        OAuthStore(symlink_db)
+
+
+def test_sqlite_pragma_order_and_failed_init_closes_connection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executed_sql: list[str] = []
+    closed_flags: list[bool] = []
+    real_connect = sqlite3.connect
+
+    class RecordingConnection(sqlite3.Connection):
+        def execute(self, sql: str, parameters: Any = (), /) -> sqlite3.Cursor:
+            executed_sql.append(sql.strip())
+            return super().execute(sql, parameters)
+
+        def close(self) -> None:
+            closed_flags.append(True)
+            super().close()
+
+    def patched_connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        kwargs["factory"] = RecordingConnection
+        conn: sqlite3.Connection = real_connect(*args, **kwargs)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", patched_connect)
+
+    # 1. Verify busy_timeout=5000 precedes journal_mode=WAL.
+    ok_db = tmp_path / "ordered.sqlite3"
+    with OAuthStore(ok_db):
+        pass
+    busy_idx = executed_sql.index("PRAGMA busy_timeout=5000")
+    wal_idx = executed_sql.index("PRAGMA journal_mode=WAL")
+    assert busy_idx < wal_idx
+
+    # 2. Verify failed init (schema mismatch) closes the SQLite connection (no FD leak).
+    bad_db = tmp_path / "bad_version.sqlite3"
+    setup_conn = real_connect(bad_db)
+    try:
+        setup_conn.execute("PRAGMA user_version = 99")
+        setup_conn.commit()
+    finally:
+        setup_conn.close()
+
+    closed_flags.clear()
+    with pytest.raises(RuntimeError, match="Unsupported OAuth SQLite schema"):
+        OAuthStore(bad_db)
+    assert closed_flags == [True]
+
+
+def test_transaction_handles_commit_failure_and_already_rolled_back_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = tmp_path / "tx.sqlite3"
+
+    # 1. Already-rolled-back transaction must not mask the original exception.
+    with (
+        OAuthStore(db_path) as store,
+        pytest.raises(ValueError, match="original failure"),
+        store._transaction() as conn,
+    ):
+        conn.execute("ROLLBACK")
+        assert conn.in_transaction is False
+        raise ValueError("original failure")
+
+    # 2. COMMIT failure inside _transaction triggers guarded ROLLBACK without masking error.
+    real_connect = sqlite3.connect
+    events: list[str] = []
+
+    class FailingCommitConnection(sqlite3.Connection):
+        fail_commit: bool = False
+        fail_rollback: bool = False
+
+        def execute(self, sql: str, parameters: Any = (), /) -> sqlite3.Cursor:
+            normalized = sql.strip().upper()
+            if normalized == "COMMIT" and self.fail_commit:
+                events.append("commit_failed")
+                raise sqlite3.OperationalError("simulated commit failure")
+            if normalized == "ROLLBACK" and self.fail_rollback:
+                events.append("rollback_failed")
+                raise sqlite3.OperationalError("simulated rollback failure")
+            if normalized == "ROLLBACK":
+                events.append("rollback_ok")
+            return super().execute(sql, parameters)
+
+    def patched_connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        kwargs["factory"] = FailingCommitConnection
+        conn: sqlite3.Connection = real_connect(*args, **kwargs)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", patched_connect)
+
+    with OAuthStore(tmp_path / "tx_commit_fail.sqlite3") as store:
+        conn = store._conn
+        assert isinstance(conn, FailingCommitConnection)
+        conn.fail_commit = True
+        with (
+            pytest.raises(sqlite3.OperationalError, match="simulated commit failure"),
+            store._transaction() as tx_conn,
+        ):
+            tx_conn.execute(
+                "INSERT INTO pairing_codes (code_hash, created_at, expires_at, consumed_at) "
+                "VALUES ('deadbeef', 1.0, 2.0, NULL)"
+            )
+        assert events == ["commit_failed", "rollback_ok"]
+        assert conn.in_transaction is False
+
+        # Secondary ROLLBACK error must still preserve the original COMMIT error.
+        events.clear()
+        conn.fail_rollback = True
+        with (
+            pytest.raises(sqlite3.OperationalError, match="simulated commit failure"),
+            store._transaction() as tx_conn,
+        ):
+            tx_conn.execute(
+                "INSERT INTO pairing_codes (code_hash, created_at, expires_at, consumed_at) "
+                "VALUES ('cafebabe', 1.0, 2.0, NULL)"
+            )
+        assert events == ["commit_failed", "rollback_failed"]
+        conn.fail_commit = False
+        conn.fail_rollback = False
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+
+
+def test_prune_expired_and_periodic_throttled_pruning(tmp_path: Path) -> None:
+    db_path = tmp_path / "prune.sqlite3"
+    clock = FakeClock(1_700_000_000.0)
+    _, challenge = _pkce_pair()
+
+    with OAuthStore(db_path, clock=clock) as store:
+        created = store.create_client("Prune Client", ["https://client.example/cb"])
+        cid = created.client.client_id
+
+        # Seed rows at t=0.
+        exp_pair = store.create_pairing_code(ttl_seconds=60)
+        active_pair = store.create_pairing_code(ttl_seconds=5000)
+        exp_auth = store.create_auth_code(
+            client_id=cid,
+            redirect_uri="https://client.example/cb",
+            code_challenge=challenge,
+            ttl_seconds=60,
+        )
+        active_auth = store.create_auth_code(
+            client_id=cid,
+            redirect_uri="https://client.example/cb",
+            code_challenge=challenge,
+            ttl_seconds=5000,
+        )
+        exp_access, _ = store.issue_token(token_type="access", client_id=cid, ttl_seconds=60)
+        active_access, _ = store.issue_token(token_type="access", client_id=cid, ttl_seconds=5000)
+        active_kill, _ = store.issue_token(token_type="kill", label="active-kill")
+        old_revoked_kill, old_revoked_rec = store.issue_token(token_type="kill", label="old-rev")
+        assert store.revoke_token(old_revoked_kill) is True
+
+        # Advance 4000s: old_revoked_kill is older than 3600s retention; freshly revoked is not.
+        clock.advance(4000.0)
+        fresh_revoked_kill, fresh_revoked_rec = store.issue_token(
+            token_type="kill", label="fresh-rev"
+        )
+        assert store.revoke_token(fresh_revoked_kill) is True
+
+        # Explicit prune with 3600s retention removes old_revoked_kill + expired rows,
+        # preserving active rows and freshly revoked kill token.
+        store.prune_expired(revoked_retention_seconds=3600)
+
+        remaining_pairs = {
+            r["code_hash"]
+            for r in store._conn.execute("SELECT code_hash FROM pairing_codes").fetchall()
+        }
+        remaining_auths = {
+            r["code_hash"]
+            for r in store._conn.execute("SELECT code_hash FROM auth_codes").fetchall()
+        }
+        remaining_tokens = {
+            r["token_hash"] for r in store._conn.execute("SELECT token_hash FROM tokens").fetchall()
+        }
+
+        assert sha256_hex(exp_pair) not in remaining_pairs
+        assert sha256_hex(active_pair) in remaining_pairs
+        assert sha256_hex(exp_auth) not in remaining_auths
+        assert sha256_hex(active_auth) in remaining_auths
+        assert sha256_hex(exp_access) not in remaining_tokens
+        assert sha256_hex(active_access) in remaining_tokens
+        assert sha256_hex(active_kill) in remaining_tokens
+        assert old_revoked_rec.token_hash not in remaining_tokens
+        assert fresh_revoked_rec.token_hash in remaining_tokens
+
+        # Periodic throttled pruning (300s interval): create short-lived code, advance 120s (<300s).
+        short_pair = store.create_pairing_code(ttl_seconds=60)
+        clock.advance(120.0)
+        store.create_pairing_code(ttl_seconds=600)
+        pairs_before = {
+            r["code_hash"]
+            for r in store._conn.execute("SELECT code_hash FROM pairing_codes").fetchall()
+        }
+        assert sha256_hex(short_pair) in pairs_before  # Throttled; not yet pruned
+
+        # Advance another 200s (total 320s >= 300s): next write triggers periodic prune.
+        clock.advance(200.0)
+        store.create_pairing_code(ttl_seconds=600)
+        pairs_after = {
+            r["code_hash"]
+            for r in store._conn.execute("SELECT code_hash FROM pairing_codes").fetchall()
+        }
+        assert sha256_hex(short_pair) not in pairs_after

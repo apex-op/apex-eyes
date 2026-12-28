@@ -7,15 +7,19 @@ import base64
 import hashlib
 import logging
 import re
+import threading
+import time
 from pathlib import Path
 from urllib.parse import parse_qs, quote_plus, urlsplit
 
 import httpx
 import pytest
+from starlette.applications import Starlette
 
 from apex_eyes.app import create_app
 from apex_eyes.config import Settings
-from apex_eyes.storage import OAuthStore
+from apex_eyes.oauth import OAuthService, create_oauth_routes
+from apex_eyes.storage import ClientRecord, OAuthStore
 
 
 class FakeClock:
@@ -609,4 +613,151 @@ async def test_malformed_multipart_payloads_return_400(tmp_path: Path) -> None:
             assert token_resp.status_code == 400
             assert token_resp.json()["error"] == "invalid_request"
         finally:
+            store.close()
+
+
+@pytest.mark.anyio
+async def test_scrypt_runs_off_event_loop_and_is_bounded_to_two_concurrent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, _, store, http = _make_stack(tmp_path)
+    created = store.create_client("Concurrency Client", ["https://client.example/cb"])
+    main_tid = threading.get_ident()
+
+    state_lock = threading.Lock()
+    active = 0
+    max_active = 0
+    seen_tids: set[int] = set()
+    real_verify = store.verify_client_credentials
+
+    def slow_verify(client_id: str, client_secret: str) -> ClientRecord | None:
+        nonlocal active, max_active
+        with state_lock:
+            active += 1
+            max_active = max(max_active, active)
+            seen_tids.add(threading.get_ident())
+        try:
+            time.sleep(0.08)
+            return real_verify(client_id, client_secret)
+        finally:
+            with state_lock:
+                active -= 1
+
+    monkeypatch.setattr(store, "verify_client_credentials", slow_verify)
+
+    ticks = 0
+    stop_heartbeat = asyncio.Event()
+
+    async def heartbeat() -> None:
+        nonlocal ticks
+        while not stop_heartbeat.is_set():
+            ticks += 1
+            await asyncio.sleep(0.01)
+
+    async with http:
+        try:
+            hb_task = asyncio.create_task(heartbeat())
+            try:
+                responses = await asyncio.gather(
+                    *(
+                        http.post(
+                            "/oauth/token",
+                            data={
+                                "grant_type": "unsupported_test_grant",
+                                "client_id": created.client.client_id,
+                                "client_secret": created.client_secret,
+                            },
+                        )
+                        for _ in range(5)
+                    )
+                )
+            finally:
+                stop_heartbeat.set()
+                await hb_task
+
+            assert all(r.status_code == 400 for r in responses)
+            assert all(r.json()["error"] == "unsupported_grant_type" for r in responses)
+            assert seen_tids and main_tid not in seen_tids
+            assert max_active == 2
+            assert ticks >= 5
+        finally:
+            store.close()
+
+
+@pytest.mark.anyio
+async def test_exchange_cache_and_code_locks_evict_promptly_via_timer_and_close(
+    tmp_path: Path,
+) -> None:
+    verifier, challenge = _pkce_pair()
+    redirect_uri = "https://client.example/cb"
+    settings = Settings(
+        db_path=tmp_path / "oauth.sqlite3",
+        public_origin="https://apex-eyes.example",
+        auth_code_idempotency_seconds=0.08,
+    )
+    store = OAuthStore(settings.db_path)
+    created = store.create_client("Eviction Client", [redirect_uri])
+    service = OAuthService(settings=settings, store=store)
+    app = Starlette(routes=create_oauth_routes(service))
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url=settings.public_origin,
+    ) as http:
+        try:
+            code1 = store.create_auth_code(
+                client_id=created.client.client_id,
+                redirect_uri=redirect_uri,
+                code_challenge=challenge,
+            )
+            resp1 = await http.post(
+                "/oauth/token",
+                data={
+                    "grant_type": "authorization_code",
+                    "client_id": created.client.client_id,
+                    "client_secret": created.client_secret,
+                    "code": code1,
+                    "redirect_uri": redirect_uri,
+                    "code_verifier": verifier,
+                },
+            )
+            assert resp1.status_code == 200
+            assert len(service._exchange_cache) == 1
+            assert len(service._exchange_timers) == 1
+            assert len(service._code_locks) == 1
+
+            # Zero subsequent requests: call_later timer must evict cache & idle lock promptly.
+            await asyncio.sleep(0.2)
+            assert service._exchange_cache == {}
+            assert service._exchange_timers == {}
+            assert service._code_locks == {}
+
+            # close() immediately cancels timers and scrubs cached entries before TTL elapses.
+            code2 = store.create_auth_code(
+                client_id=created.client.client_id,
+                redirect_uri=redirect_uri,
+                code_challenge=challenge,
+            )
+            resp2 = await http.post(
+                "/oauth/token",
+                data={
+                    "grant_type": "authorization_code",
+                    "client_id": created.client.client_id,
+                    "client_secret": created.client_secret,
+                    "code": code2,
+                    "redirect_uri": redirect_uri,
+                    "code_verifier": verifier,
+                },
+            )
+            assert resp2.status_code == 200
+            assert len(service._exchange_cache) == 1
+            timers = list(service._exchange_timers.values())
+            service.close()
+            assert all(t.cancelled() for t in timers)
+            assert service._exchange_cache == {}
+            assert service._exchange_timers == {}
+            assert service._code_locks == {}
+        finally:
+            service.close()
             store.close()

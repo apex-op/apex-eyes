@@ -37,6 +37,7 @@ from apex_eyes.workspace import (
     WorkspaceError,
     format_stamped_output,
     list_mounted_repos,
+    read_stream_bounded,
     resolve_branch,
     resolve_git_context,
     resolve_repo,
@@ -61,7 +62,9 @@ SEARCH_MAX_MATCHES = 60
 SEARCH_MAX_BYTES = 32_768  # 32 KiB hard output cap
 SEARCH_MAX_FILESIZE = "1M"
 SEARCH_MAX_COLUMNS = 240
+SEARCH_RG_THREADS = 2  # Bound per-invocation ripgrep worker threads under CPUQuota
 _SEARCH_STREAM_LIMIT = 65_536
+_SEARCH_MAX_STDERR_BYTES = 8_192
 
 DIFF_MAX_BYTES = 65_536  # 64 KiB hard output cap
 _DIFF_SUBPROCESS_CAP = 524_288  # 512 KiB intermediate capture before filtering/redaction/64 KiB cap
@@ -332,6 +335,7 @@ class ReadOnlyToolset:
     ) -> None:
         self._settings = settings
         self._clock: Callable[[], float] = time.time if clock is None else clock
+        self._subprocess_semaphore = asyncio.Semaphore(settings.max_concurrent_subprocesses)
 
     def _resolve_repo_or_error(self, repo: str | None) -> MountedRepo:
         try:
@@ -345,37 +349,13 @@ class ReadOnlyToolset:
         except PathSecurityError as exc:
             raise ToolError(str(exc)) from exc
 
-    async def list_workspace(
+    def _list_workspace_sync(
         self,
-        repo: str | None = None,
-        path: str = "",
-        max_depth: int = LIST_DEFAULT_MAX_DEPTH,
-    ) -> str:
-        """List mounted repositories or directory entries inside a mounted repository."""
-        if max_depth < 1:
-            raise ToolError("max_depth must be >= 1.")
-        effective_max_depth = min(max_depth, LIST_HARD_MAX_DEPTH)
-
-        # Multi-repo index when repo is omitted, path is empty/root, and >1 repos are mounted.
-        if repo is None and path.strip() in {"", "."}:
-            mounted = list_mounted_repos(self._settings)
-            if not mounted:
-                raise ToolError("No repositories are currently mounted.")
-            if len(mounted) > 1:
-                branches = await asyncio.gather(
-                    *(resolve_branch(self._settings, item) for item in mounted)
-                )
-                lines = ["Mounted repositories:"]
-                for item, branch in zip(mounted, branches, strict=True):
-                    lines.append(f"- {item.slug} (branch: {branch})")
-                lines.append('Pass repo="<slug>" to inspect files inside a specific repository.')
-                return format_stamped_output("workspace", "multi", "\n".join(lines))
-
+        repo: str | None,
+        rel: PurePosixPath,
+        effective_max_depth: int,
+    ) -> tuple[MountedRepo, list[str], bool, int]:
         mounted_repo = self._resolve_repo_or_error(repo)
-        rel = self._normalize_path_or_error(path, allow_empty=True)
-        if rel != PurePosixPath(".") and is_blocked_path(rel) is not None:
-            raise ToolError("Access denied: path matches blocked secret/sensitive pattern.")
-
         try:
             root_fd = open_dir_nofollow(mounted_repo.root, rel)
         except (BlockedPathError, NonRegularFileError, PathSecurityError) as exc:
@@ -442,7 +422,54 @@ class ReadOnlyToolset:
         finally:
             os.close(root_fd)
 
-        branch = await resolve_branch(self._settings, mounted_repo)
+        return mounted_repo, entries, truncated, hidden_blocked
+
+    async def list_workspace(
+        self,
+        repo: str | None = None,
+        path: str = "",
+        max_depth: int = LIST_DEFAULT_MAX_DEPTH,
+    ) -> str:
+        """List mounted repositories or directory entries inside a mounted repository."""
+        if max_depth < 1:
+            raise ToolError("max_depth must be >= 1.")
+        effective_max_depth = min(max_depth, LIST_HARD_MAX_DEPTH)
+
+        # Multi-repo index when repo is omitted, path is empty/root, and >1 repos are mounted.
+        if repo is None and path.strip() in {"", "."}:
+            mounted = await asyncio.to_thread(list_mounted_repos, self._settings)
+            if not mounted:
+                raise ToolError("No repositories are currently mounted.")
+            if len(mounted) > 1:
+                branches = await asyncio.gather(
+                    *(
+                        resolve_branch(
+                            self._settings,
+                            item,
+                            semaphore=self._subprocess_semaphore,
+                        )
+                        for item in mounted
+                    )
+                )
+                lines = ["Mounted repositories:"]
+                for item, branch in zip(mounted, branches, strict=True):
+                    lines.append(f"- {item.slug} (branch: {branch})")
+                lines.append('Pass repo="<slug>" to inspect files inside a specific repository.')
+                return format_stamped_output("workspace", "multi", "\n".join(lines))
+
+        rel = self._normalize_path_or_error(path, allow_empty=True)
+        if rel != PurePosixPath(".") and is_blocked_path(rel) is not None:
+            raise ToolError("Access denied: path matches blocked secret/sensitive pattern.")
+
+        mounted_repo, entries, truncated, hidden_blocked = await asyncio.to_thread(
+            self._list_workspace_sync, repo, rel, effective_max_depth
+        )
+
+        branch = await resolve_branch(
+            self._settings,
+            mounted_repo,
+            semaphore=self._subprocess_semaphore,
+        )
         body_lines: list[str] = entries if entries else ["(empty directory)"]
         if truncated:
             body_lines.append(f"[truncated: reached hard limit of {LIST_MAX_PATHS} paths]")
@@ -450,22 +477,23 @@ class ReadOnlyToolset:
             body_lines.append(f"[omitted {hidden_blocked} blocked sensitive path(s)]")
         return format_stamped_output(mounted_repo.slug, branch, "\n".join(body_lines))
 
-    async def read_file(
+    def _read_file_sync(
         self,
-        path: str,
-        repo: str | None = None,
-        start_line: int = 1,
-        end_line: int | None = None,
-    ) -> str:
-        """Read a bounded line range from a text file with binary, symlink, and secret guards."""
-        if start_line < 1:
-            raise ToolError("start_line must be >= 1.")
-        if end_line is not None and end_line < start_line:
-            raise ToolError("end_line must be >= start_line.")
-
+        repo: str | None,
+        rel: PurePosixPath,
+        start_line: int,
+        end_line: int | None,
+    ) -> tuple[
+        MountedRepo,
+        os.stat_result,
+        list[str],
+        int,
+        int | None,
+        int | None,
+        bool,
+        bool,
+    ]:
         mounted_repo = self._resolve_repo_or_error(repo)
-        rel = self._normalize_path_or_error(path, allow_empty=False)
-
         try:
             file_fd, st = open_file_nofollow(mounted_repo.root, rel)
         except (BlockedPathError, NonRegularFileError, PathSecurityError) as exc:
@@ -614,7 +642,47 @@ class ReadOnlyToolset:
                     _process_raw_line(bytes(line_buf))
                     line_buf.clear()
 
-        branch = await resolve_branch(self._settings, mounted_repo)
+        return (
+            mounted_repo,
+            st,
+            collected,
+            lineno,
+            first_line_emitted,
+            last_line_emitted,
+            truncated_lines,
+            truncated_bytes,
+        )
+
+    async def read_file(
+        self,
+        path: str,
+        repo: str | None = None,
+        start_line: int = 1,
+        end_line: int | None = None,
+    ) -> str:
+        """Read a bounded line range from a text file with binary, symlink, and secret guards."""
+        if start_line < 1:
+            raise ToolError("start_line must be >= 1.")
+        if end_line is not None and end_line < start_line:
+            raise ToolError("end_line must be >= start_line.")
+
+        rel = self._normalize_path_or_error(path, allow_empty=False)
+        (
+            mounted_repo,
+            st,
+            collected,
+            lineno,
+            first_line_emitted,
+            last_line_emitted,
+            truncated_lines,
+            truncated_bytes,
+        ) = await asyncio.to_thread(self._read_file_sync, repo, rel, start_line, end_line)
+
+        branch = await resolve_branch(
+            self._settings,
+            mounted_repo,
+            semaphore=self._subprocess_semaphore,
+        )
 
         header_lines: list[str] = []
         if abs(self._clock() - st.st_mtime) < READ_MTIME_DRIFT_SECONDS:
@@ -677,32 +745,37 @@ class ReadOnlyToolset:
             if glob.startswith("-"):
                 raise ToolError("glob must not start with '-'.")
 
-        mounted_repo = self._resolve_repo_or_error(repo)
-        rel = self._normalize_path_or_error(path, allow_empty=True)
-
-        if rel != PurePosixPath("."):
-            if is_blocked_path(rel) is not None:
-                raise ToolError("Access denied: path matches blocked secret/sensitive pattern.")
-            # Verify target exists with zero symlink/FIFO/special-file components.
-            try:
-                dir_fd = open_dir_nofollow(mounted_repo.root, rel)
-                os.close(dir_fd)
-            except NotADirectoryError:
+        def _validate_search_target() -> MountedRepo:
+            target_repo = self._resolve_repo_or_error(repo)
+            if rel != PurePosixPath("."):
+                if is_blocked_path(rel) is not None:
+                    raise ToolError("Access denied: path matches blocked secret/sensitive pattern.")
+                # Verify target exists with zero symlink/FIFO/special-file components.
                 try:
-                    file_fd, _ = open_file_nofollow(mounted_repo.root, rel)
-                    os.close(file_fd)
+                    dir_fd = open_dir_nofollow(target_repo.root, rel)
+                    os.close(dir_fd)
+                except NotADirectoryError:
+                    try:
+                        file_fd, _ = open_file_nofollow(target_repo.root, rel)
+                        os.close(file_fd)
+                    except (BlockedPathError, NonRegularFileError, PathSecurityError) as exc:
+                        raise ToolError(str(exc)) from exc
+                    except FileNotFoundError as exc:
+                        raise ToolError(f"Search path not found: {rel}") from exc
+                    except OSError as exc:
+                        raise ToolError(
+                            f"Unable to access search path {rel}: {exc.strerror}"
+                        ) from exc
                 except (BlockedPathError, NonRegularFileError, PathSecurityError) as exc:
                     raise ToolError(str(exc)) from exc
                 except FileNotFoundError as exc:
                     raise ToolError(f"Search path not found: {rel}") from exc
                 except OSError as exc:
                     raise ToolError(f"Unable to access search path {rel}: {exc.strerror}") from exc
-            except (BlockedPathError, NonRegularFileError, PathSecurityError) as exc:
-                raise ToolError(str(exc)) from exc
-            except FileNotFoundError as exc:
-                raise ToolError(f"Search path not found: {rel}") from exc
-            except OSError as exc:
-                raise ToolError(f"Unable to access search path {rel}: {exc.strerror}") from exc
+            return target_repo
+
+        rel = self._normalize_path_or_error(path, allow_empty=True)
+        mounted_repo = await asyncio.to_thread(_validate_search_target)
 
         cmd: list[str] = [
             self._settings.rg_bin,
@@ -713,6 +786,7 @@ class ReadOnlyToolset:
             "--with-filename",
             "--line-number",
             "--null",
+            f"--threads={SEARCH_RG_THREADS}",
             f"--max-filesize={SEARCH_MAX_FILESIZE}",
             f"--max-columns={SEARCH_MAX_COLUMNS}",
             "--max-columns-preview",
@@ -737,29 +811,6 @@ class ReadOnlyToolset:
             "RIPGREP_CONFIG_PATH": "/dev/null",
         }
 
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=str(mounted_repo.root),
-                env=env,
-                limit=_SEARCH_STREAM_LIMIT,
-            )
-        except OSError as exc:
-            if exc.errno == errno.ENOENT:
-                raise ToolError(f"ripgrep binary not found at {self._settings.rg_bin!r}.") from exc
-            raise ToolError(f"Failed to start ripgrep: {exc.strerror}") from exc
-
-        def _kill_proc() -> None:
-            if proc.returncode is None:
-                with contextlib.suppress(ProcessLookupError):
-                    proc.kill()
-
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + SEARCH_TIMEOUT_SECONDS
-
         matches: list[str] = []
         matches_bytes = 0
         # Reserve room for Line-1 stamp + truncation notice inside 32 KiB.
@@ -767,90 +818,117 @@ class ReadOnlyToolset:
         truncated_matches = False
         truncated_bytes = False
         timed_out = False
+        returncode = 0
+        stderr_bytes = b""
 
-        async def _read_stderr_bounded() -> bytes:
-            if proc.stderr is None:
-                return b""
-            chunks: list[bytes] = []
-            total = 0
-            while total < 8_192:
-                chunk = await proc.stderr.read(4_096)
-                if not chunk:
-                    break
-                chunks.append(chunk[: 8_192 - total])
-                total += len(chunks[-1])
-            return b"".join(chunks)
+        async with self._subprocess_semaphore:
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    cwd=str(mounted_repo.root),
+                    env=env,
+                    limit=_SEARCH_STREAM_LIMIT,
+                )
+            except OSError as exc:
+                if exc.errno == errno.ENOENT:
+                    raise ToolError(
+                        f"ripgrep binary not found at {self._settings.rg_bin!r}."
+                    ) from exc
+                raise ToolError(f"Failed to start ripgrep: {exc.strerror}") from exc
 
-        stderr_task = asyncio.create_task(_read_stderr_bounded())
-        try:
-            stdout_stream = proc.stdout
-            while stdout_stream is not None:
-                remaining = deadline - loop.time()
-                if remaining <= 0:
-                    timed_out = True
-                    _kill_proc()
-                    break
+            def _kill_proc() -> None:
+                if proc.returncode is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + SEARCH_TIMEOUT_SECONDS
+            stderr_task = asyncio.create_task(
+                read_stream_bounded(proc.stderr, _SEARCH_MAX_STDERR_BYTES, drain_to_eof=True)
+            )
+            try:
+                stdout_stream = proc.stdout
+                while stdout_stream is not None:
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        timed_out = True
+                        _kill_proc()
+                        break
+                    try:
+                        raw_line = await asyncio.wait_for(
+                            stdout_stream.readline(), timeout=remaining
+                        )
+                    except TimeoutError:
+                        timed_out = True
+                        _kill_proc()
+                        break
+                    except ValueError:
+                        # Line exceeded stream buffer limit; skip safely.
+                        continue
+
+                    if not raw_line:
+                        break
+
+                    decoded = raw_line.rstrip(b"\r\n").decode("utf-8", errors="replace")
+                    raw_file, sep, rest = decoded.partition("\x00")
+                    if not sep:
+                        continue
+                    if raw_file.startswith("./"):
+                        raw_file = raw_file[2:]
+                    try:
+                        match_rel = normalize_relative_path(raw_file, allow_empty=False)
+                    except PathSecurityError:
+                        continue
+                    if is_blocked_path(match_rel) is not None:
+                        continue
+                    if not await asyncio.to_thread(
+                        is_safe_regular_file_nofollow, mounted_repo.root, match_rel
+                    ):
+                        continue
+
+                    formatted = redact_secrets(f"{match_rel}:{rest}")
+                    encoded_len = len(formatted.encode("utf-8")) + (1 if matches else 0)
+
+                    if len(matches) >= SEARCH_MAX_MATCHES:
+                        truncated_matches = True
+                        _kill_proc()
+                        break
+                    if matches_bytes + encoded_len > match_byte_budget:
+                        if not matches:
+                            clipped, _ = _truncate_utf8_bytes(formatted, max(64, match_byte_budget))
+                            matches.append(clipped)
+                        truncated_bytes = True
+                        _kill_proc()
+                        break
+
+                    matches.append(formatted)
+                    matches_bytes += encoded_len
+
+                remaining_wait = max(0.05, deadline - loop.time())
                 try:
-                    raw_line = await asyncio.wait_for(stdout_stream.readline(), timeout=remaining)
+                    returncode = await asyncio.wait_for(proc.wait(), timeout=remaining_wait)
                 except TimeoutError:
                     timed_out = True
                     _kill_proc()
-                    break
-                except ValueError:
-                    # Line exceeded stream buffer limit; skip safely.
-                    continue
+                    returncode = await proc.wait()
 
-                if not raw_line:
-                    break
-
-                decoded = raw_line.rstrip(b"\r\n").decode("utf-8", errors="replace")
-                raw_file, sep, rest = decoded.partition("\x00")
-                if not sep:
-                    continue
-                if raw_file.startswith("./"):
-                    raw_file = raw_file[2:]
+                stderr_timeout = max(0.05, min(1.0, deadline - loop.time()))
                 try:
-                    match_rel = normalize_relative_path(raw_file, allow_empty=False)
-                except PathSecurityError:
-                    continue
-                if is_blocked_path(match_rel) is not None:
-                    continue
-                if not is_safe_regular_file_nofollow(mounted_repo.root, match_rel):
-                    continue
-
-                formatted = redact_secrets(f"{match_rel}:{rest}")
-                encoded_len = len(formatted.encode("utf-8")) + (1 if matches else 0)
-
-                if len(matches) >= SEARCH_MAX_MATCHES:
-                    truncated_matches = True
+                    stderr_bytes, _ = await asyncio.wait_for(stderr_task, timeout=stderr_timeout)
+                except TimeoutError:
                     _kill_proc()
-                    break
-                if matches_bytes + encoded_len > match_byte_budget:
-                    if not matches:
-                        clipped, _ = _truncate_utf8_bytes(formatted, max(64, match_byte_budget))
-                        matches.append(clipped)
-                    truncated_bytes = True
-                    _kill_proc()
-                    break
-
-                matches.append(formatted)
-                matches_bytes += encoded_len
-
-            remaining_wait = max(0.05, deadline - loop.time())
-            try:
-                returncode = await asyncio.wait_for(proc.wait(), timeout=remaining_wait)
-            except TimeoutError:
-                timed_out = True
+                    stderr_task.cancel()
+                    await asyncio.gather(stderr_task, return_exceptions=True)
+                    stderr_bytes = b""
+            except BaseException:
                 _kill_proc()
-                returncode = await proc.wait()
-
-            stderr_bytes = await stderr_task
-        except BaseException:
-            _kill_proc()
-            stderr_task.cancel()
-            await asyncio.gather(stderr_task, return_exceptions=True)
-            await proc.wait()
-            raise
+                stderr_task.cancel()
+                await asyncio.gather(stderr_task, return_exceptions=True)
+                await proc.wait()
+                raise
 
         if timed_out and not matches:
             raise ToolError(f"Search timed out after {SEARCH_TIMEOUT_SECONDS:.1f}s.")
@@ -860,7 +938,11 @@ class ReadOnlyToolset:
             err_msg = redact_secrets(stderr_bytes.decode("utf-8", errors="replace").strip())
             raise ToolError(f"Search failed: {err_msg or f'ripgrep exited with code {returncode}'}")
 
-        branch = await resolve_branch(self._settings, mounted_repo)
+        branch = await resolve_branch(
+            self._settings,
+            mounted_repo,
+            semaphore=self._subprocess_semaphore,
+        )
         body = "\n".join(matches) if matches else "(no matches)"
 
         reasons: list[str] = []
@@ -887,8 +969,8 @@ class ReadOnlyToolset:
 
     async def git_status(self, repo: str | None = None) -> str:
         """Return lock-free git porcelain v2 status plus recent commits with secret filtering."""
-        mounted_repo = self._resolve_repo_or_error(repo)
-        git_ctx = resolve_git_context(self._settings, mounted_repo)
+        mounted_repo = await asyncio.to_thread(self._resolve_repo_or_error, repo)
+        git_ctx = await asyncio.to_thread(resolve_git_context, self._settings, mounted_repo)
         if git_ctx is None:
             raise ToolError(f"Repository {mounted_repo.slug!r} is not a git repository.")
 
@@ -898,6 +980,7 @@ class ReadOnlyToolset:
                 git_ctx,
                 ["status", "--porcelain=v2", "--branch", "--untracked-files=normal"],
                 timeout_seconds=DEFAULT_GIT_TIMEOUT_SECONDS,
+                semaphore=self._subprocess_semaphore,
             )
         except WorkspaceError as exc:
             raise ToolError(str(exc)) from exc
@@ -932,6 +1015,7 @@ class ReadOnlyToolset:
                 git_ctx,
                 ["log", "-n", "5", "--oneline", "--decorate=short"],
                 timeout_seconds=DEFAULT_GIT_TIMEOUT_SECONDS,
+                semaphore=self._subprocess_semaphore,
             )
         except WorkspaceError as exc:
             raise ToolError(str(exc)) from exc
@@ -953,7 +1037,11 @@ class ReadOnlyToolset:
                 err = redact_secrets(log_res.stderr.strip())
                 raise ToolError(f"git log failed: {err or f'exit code {log_res.returncode}'}")
 
-        branch = await resolve_branch(self._settings, mounted_repo)
+        branch = await resolve_branch(
+            self._settings,
+            mounted_repo,
+            semaphore=self._subprocess_semaphore,
+        )
         sections: list[str] = ["Status:"]
         if filtered_status:
             sections.append("\n".join(filtered_status))
@@ -980,8 +1068,8 @@ class ReadOnlyToolset:
         include_lockfiles: bool = False,
     ) -> str:
         """Return lock-free git diff with prepended --stat, secret filtering, and 64 KiB cap."""
-        mounted_repo = self._resolve_repo_or_error(repo)
-        git_ctx = resolve_git_context(self._settings, mounted_repo)
+        mounted_repo = await asyncio.to_thread(self._resolve_repo_or_error, repo)
+        git_ctx = await asyncio.to_thread(resolve_git_context, self._settings, mounted_repo)
         if git_ctx is None:
             raise ToolError(f"Repository {mounted_repo.slug!r} is not a git repository.")
 
@@ -1001,7 +1089,7 @@ class ReadOnlyToolset:
             rel_target = self._normalize_path_or_error(path, allow_empty=False)
             if is_blocked_path(rel_target) is not None:
                 raise ToolError("Access denied: path matches blocked secret/sensitive pattern.")
-            if has_symlink_component(mounted_repo.root, rel_target):
+            if await asyncio.to_thread(has_symlink_component, mounted_repo.root, rel_target):
                 raise ToolError("Symlinks are not allowed in repository paths.")
 
         common_args: list[str] = [
@@ -1029,6 +1117,7 @@ class ReadOnlyToolset:
                 [*common_args, "--stat", *pathspecs],
                 timeout_seconds=DEFAULT_GIT_TIMEOUT_SECONDS,
                 max_stdout_bytes=DIFF_MAX_BYTES,
+                semaphore=self._subprocess_semaphore,
             )
             diff_res = await run_git_readonly(
                 self._settings,
@@ -1036,6 +1125,7 @@ class ReadOnlyToolset:
                 [*common_args, *pathspecs],
                 timeout_seconds=DEFAULT_GIT_TIMEOUT_SECONDS,
                 max_stdout_bytes=_DIFF_SUBPROCESS_CAP,
+                semaphore=self._subprocess_semaphore,
             )
         except WorkspaceError as exc:
             raise ToolError(str(exc)) from exc
@@ -1057,7 +1147,11 @@ class ReadOnlyToolset:
         )
         hidden_total = max(hidden_stat, hidden_diff)
 
-        branch = await resolve_branch(self._settings, mounted_repo)
+        branch = await resolve_branch(
+            self._settings,
+            mounted_repo,
+            semaphore=self._subprocess_semaphore,
+        )
 
         parts: list[str] = []
         if filtered_stat:

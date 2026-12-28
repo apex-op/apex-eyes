@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import math
+import os
 import re
 import sqlite3
+import stat
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -26,6 +30,8 @@ from apex_eyes.crypto import (
 SCHEMA_VERSION = 1
 PairingStatus = Literal["ok", "invalid", "locked"]
 _TOKEN_PREFIX_RE = re.compile(r"^[0-9a-f]{8,64}$")
+DEFAULT_REVOKED_TOKEN_RETENTION_SECONDS = 7 * 86400  # Keep revoked audit rows for 7 days
+_PRUNE_INTERVAL_SECONDS = 300.0  # Throttle opportunistic pruning to once per 5 minutes
 
 
 class TokenKind(StrEnum):
@@ -168,6 +174,57 @@ class PairingResult:
     retry_after_seconds: int = 0
 
 
+def _ensure_private_parent_dir(parent: Path) -> None:
+    """Create parent directory with 0700 permissions when owned by current user and non-sticky."""
+    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        st = os.lstat(parent)
+    except OSError:
+        return
+    if (
+        stat.S_ISDIR(st.st_mode)
+        and st.st_uid == os.geteuid()
+        and not (st.st_mode & stat.S_ISVTX)
+        and stat.S_IMODE(st.st_mode) != 0o700
+    ):
+        with contextlib.suppress(OSError):
+            os.chmod(parent, 0o700)
+
+
+def _precreate_private_db_file(db_path: Path) -> None:
+    """Pre-create missing DB file with 0600 without following symlinks, tightening existing file."""
+    flags = os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW
+    try:
+        fd = os.open(db_path, flags, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise RuntimeError(f"Refusing to open symlinked database path: {db_path}") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError(f"Database path is not a regular file: {db_path}")
+        if stat.S_IMODE(st.st_mode) != 0o600:
+            with contextlib.suppress(OSError):
+                os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+
+
+def _enforce_private_sqlite_files(db_path: Path) -> None:
+    """Apply 0600 permissions to regular non-symlink DB, -wal, and -shm files."""
+    for candidate in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
+        try:
+            st = os.lstat(candidate)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        if stat.S_IMODE(st.st_mode) != 0o600:
+            with contextlib.suppress(OSError):
+                os.chmod(candidate, 0o600)
+
+
 class OAuthStore:
     """Thread-safe SQLite store for OAuth 2.1 state (zero plaintext secrets stored)."""
 
@@ -175,20 +232,29 @@ class OAuthStore:
         self._db_path = Path(db_path)
         self._clock = clock
         self._lock = threading.RLock()
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._last_prune_at: float | None = None
+        self._wal_perms_enforced = False
+        if str(self._db_path) != ":memory:":
+            _ensure_private_parent_dir(self._db_path.parent)
+            _precreate_private_db_file(self._db_path)
         self._conn = sqlite3.connect(
             self._db_path,
             isolation_level=None,
             check_same_thread=False,
         )
         self._conn.row_factory = sqlite3.Row
-        self._configure_and_migrate()
+        try:
+            self._configure_and_migrate()
+        except BaseException:
+            with contextlib.suppress(sqlite3.Error):
+                self._conn.close()
+            raise
 
     def _configure_and_migrate(self) -> None:
         with self._lock:
+            self._conn.execute("PRAGMA busy_timeout=5000")
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA foreign_keys=ON")
-            self._conn.execute("PRAGMA busy_timeout=5000")
             self._conn.execute("PRAGMA synchronous=NORMAL")
 
             version = self.schema_version()
@@ -205,17 +271,74 @@ class OAuthStore:
                     f"(expected {SCHEMA_VERSION})"
                 )
 
+            if str(self._db_path) != ":memory:":
+                _enforce_private_sqlite_files(self._db_path)
+                if Path(f"{self._db_path}-wal").exists():
+                    self._wal_perms_enforced = True
+
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 yield self._conn
-            except BaseException:
-                self._conn.execute("ROLLBACK")
-                raise
-            else:
                 self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    with contextlib.suppress(sqlite3.Error):
+                        self._conn.execute("ROLLBACK")
+                raise
+            if not self._wal_perms_enforced and str(self._db_path) != ":memory:":
+                _enforce_private_sqlite_files(self._db_path)
+                if Path(f"{self._db_path}-wal").exists():
+                    self._wal_perms_enforced = True
+
+    def _should_periodic_prune(self, now: float) -> bool:
+        return self._last_prune_at is None or (now - self._last_prune_at) >= _PRUNE_INTERVAL_SECONDS
+
+    def _prune_expired_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        now: float,
+        revoked_retention_seconds: int = DEFAULT_REVOKED_TOKEN_RETENTION_SECONDS,
+    ) -> int:
+        revoked_cutoff = now - revoked_retention_seconds
+        cur_pair = conn.execute(
+            "DELETE FROM pairing_codes WHERE expires_at <= ?",
+            (now,),
+        )
+        cur_auth = conn.execute(
+            "DELETE FROM auth_codes WHERE expires_at <= ?",
+            (now,),
+        )
+        cur_tok = conn.execute(
+            """
+            DELETE FROM tokens
+            WHERE (expires_at IS NOT NULL AND expires_at <= ?)
+               OR (revoked_at IS NOT NULL AND revoked_at <= ?)
+            """,
+            (now, revoked_cutoff),
+        )
+        return int(cur_pair.rowcount) + int(cur_auth.rowcount) + int(cur_tok.rowcount)
+
+    def prune_expired(
+        self,
+        *,
+        revoked_retention_seconds: int = DEFAULT_REVOKED_TOKEN_RETENTION_SECONDS,
+    ) -> int:
+        """Delete expired codes/tokens and retention-aged revoked tokens."""
+        if revoked_retention_seconds < 0:
+            raise ValueError("revoked_retention_seconds must be non-negative")
+        now = self._clock()
+        with self._transaction() as conn:
+            deleted = self._prune_expired_in_tx(
+                conn,
+                now=now,
+                revoked_retention_seconds=revoked_retention_seconds,
+            )
+        self._last_prune_at = now
+        return deleted
 
     def close(self) -> None:
         with self._lock:
@@ -403,7 +526,11 @@ class OAuthStore:
         code = generate_secret("ae_pair_", 16)
         code_hash = sha256_hex(code)
         now = self._clock()
+        did_prune = False
         with self._transaction() as conn:
+            if self._should_periodic_prune(now):
+                self._prune_expired_in_tx(conn, now=now)
+                did_prune = True
             conn.execute(
                 """
                 INSERT INTO pairing_codes (code_hash, created_at, expires_at, consumed_at)
@@ -411,6 +538,8 @@ class OAuthStore:
                 """,
                 (code_hash, now, now + ttl_seconds),
             )
+        if did_prune:
+            self._last_prune_at = now
         return code
 
     def consume_pairing_code(
@@ -422,7 +551,11 @@ class OAuthStore:
     ) -> PairingResult:
         """Atomically consume a single-use pairing code with global failure lockout."""
         now = self._clock()
+        did_prune = False
         with self._transaction() as conn:
+            if self._should_periodic_prune(now):
+                self._prune_expired_in_tx(conn, now=now)
+                did_prune = True
             throttle = conn.execute(
                 "SELECT failed_attempts, locked_until FROM pairing_throttle WHERE id = 1"
             ).fetchone()
@@ -433,18 +566,20 @@ class OAuthStore:
                 None if throttle["locked_until"] is None else float(throttle["locked_until"])
             )
 
+            result: PairingResult | None = None
             if locked_until is not None:
                 if locked_until > now:
                     retry_after = max(1, math.ceil(locked_until - now))
-                    return PairingResult(status="locked", retry_after_seconds=retry_after)
-                failed_attempts = 0
-                locked_until = None
-                conn.execute(
-                    "UPDATE pairing_throttle "
-                    "SET failed_attempts = 0, locked_until = NULL WHERE id = 1"
-                )
+                    result = PairingResult(status="locked", retry_after_seconds=retry_after)
+                else:
+                    failed_attempts = 0
+                    locked_until = None
+                    conn.execute(
+                        "UPDATE pairing_throttle "
+                        "SET failed_attempts = 0, locked_until = NULL WHERE id = 1"
+                    )
 
-            if code:
+            if result is None and code:
                 code_hash = sha256_hex(code)
                 cur = conn.execute(
                     """
@@ -461,23 +596,28 @@ class OAuthStore:
                         "UPDATE pairing_throttle "
                         "SET failed_attempts = 0, locked_until = NULL WHERE id = 1"
                     )
-                    return PairingResult(status="ok")
+                    result = PairingResult(status="ok")
 
-            failed_attempts += 1
-            if failed_attempts >= max_failures:
-                new_locked_until = now + lockout_seconds
-                conn.execute(
-                    "UPDATE pairing_throttle "
-                    "SET failed_attempts = 0, locked_until = ? WHERE id = 1",
-                    (new_locked_until,),
-                )
-                return PairingResult(status="locked", retry_after_seconds=lockout_seconds)
+            if result is None:
+                failed_attempts += 1
+                if failed_attempts >= max_failures:
+                    new_locked_until = now + lockout_seconds
+                    conn.execute(
+                        "UPDATE pairing_throttle "
+                        "SET failed_attempts = 0, locked_until = ? WHERE id = 1",
+                        (new_locked_until,),
+                    )
+                    result = PairingResult(status="locked", retry_after_seconds=lockout_seconds)
+                else:
+                    conn.execute(
+                        "UPDATE pairing_throttle SET failed_attempts = ? WHERE id = 1",
+                        (failed_attempts,),
+                    )
+                    result = PairingResult(status="invalid")
 
-            conn.execute(
-                "UPDATE pairing_throttle SET failed_attempts = ? WHERE id = 1",
-                (failed_attempts,),
-            )
-            return PairingResult(status="invalid")
+        if did_prune:
+            self._last_prune_at = now
+        return result
 
     def create_auth_code(
         self,
@@ -492,7 +632,11 @@ class OAuthStore:
         code = generate_secret("ae_code_", 32)
         code_hash = sha256_hex(code)
         now = self._clock()
+        did_prune = False
         with self._transaction() as conn:
+            if self._should_periodic_prune(now):
+                self._prune_expired_in_tx(conn, now=now)
+                did_prune = True
             conn.execute(
                 """
                 INSERT INTO auth_codes (
@@ -502,6 +646,8 @@ class OAuthStore:
                 """,
                 (code_hash, client_id, redirect_uri, code_challenge, now, now + ttl_seconds),
             )
+        if did_prune:
+            self._last_prune_at = now
         return code
 
     def _insert_token(
@@ -559,7 +705,12 @@ class OAuthStore:
             return None
         code_hash = sha256_hex(code)
         now = self._clock()
+        did_prune = False
+        issued: IssuedTokenPair | None = None
         with self._transaction() as conn:
+            if self._should_periodic_prune(now):
+                self._prune_expired_in_tx(conn, now=now)
+                did_prune = True
             row = conn.execute(
                 """
                 SELECT
@@ -572,46 +723,45 @@ class OAuthStore:
                 """,
                 (code_hash,),
             ).fetchone()
-            if row is None:
-                return None
-            if row["consumed_at"] is not None or float(row["expires_at"]) <= now:
-                return None
-            if str(row["client_id"]) != client_id:
-                return None
-            if str(row["redirect_uri"]) != redirect_uri:
-                return None
-            if not verify_pkce_s256(code_verifier, str(row["code_challenge"])):
-                return None
-
-            cur = conn.execute(
-                "UPDATE auth_codes SET consumed_at = ? WHERE code_hash = ? AND consumed_at IS NULL",
-                (now, code_hash),
-            )
-            if cur.rowcount != 1:
-                return None
-
-            access_token, access_rec = self._insert_token(
-                conn,
-                token_type=TokenKind.ACCESS,
-                client_id=client_id,
-                ttl_seconds=access_ttl_seconds,
-                label="",
-                now=now,
-            )
-            refresh_token, refresh_rec = self._insert_token(
-                conn,
-                token_type=TokenKind.REFRESH,
-                client_id=client_id,
-                ttl_seconds=refresh_ttl_seconds,
-                label="",
-                now=now,
-            )
-            return IssuedTokenPair(
-                access_token=access_token,
-                refresh_token=refresh_token,
-                access_record=access_rec,
-                refresh_record=refresh_rec,
-            )
+            if (
+                row is not None
+                and row["consumed_at"] is None
+                and float(row["expires_at"]) > now
+                and str(row["client_id"]) == client_id
+                and str(row["redirect_uri"]) == redirect_uri
+                and verify_pkce_s256(code_verifier, str(row["code_challenge"]))
+            ):
+                cur = conn.execute(
+                    "UPDATE auth_codes SET consumed_at = ? "
+                    "WHERE code_hash = ? AND consumed_at IS NULL",
+                    (now, code_hash),
+                )
+                if cur.rowcount == 1:
+                    access_token, access_rec = self._insert_token(
+                        conn,
+                        token_type=TokenKind.ACCESS,
+                        client_id=client_id,
+                        ttl_seconds=access_ttl_seconds,
+                        label="",
+                        now=now,
+                    )
+                    refresh_token, refresh_rec = self._insert_token(
+                        conn,
+                        token_type=TokenKind.REFRESH,
+                        client_id=client_id,
+                        ttl_seconds=refresh_ttl_seconds,
+                        label="",
+                        now=now,
+                    )
+                    issued = IssuedTokenPair(
+                        access_token=access_token,
+                        refresh_token=refresh_token,
+                        access_record=access_rec,
+                        refresh_record=refresh_rec,
+                    )
+        if did_prune:
+            self._last_prune_at = now
+        return issued
 
     def issue_token(
         self,
@@ -622,8 +772,12 @@ class OAuthStore:
         label: str = "",
     ) -> tuple[str, TokenRecord]:
         now = self._clock()
+        did_prune = False
         with self._transaction() as conn:
-            return self._insert_token(
+            if self._should_periodic_prune(now):
+                self._prune_expired_in_tx(conn, now=now)
+                did_prune = True
+            result = self._insert_token(
                 conn,
                 token_type=token_type,
                 client_id=client_id,
@@ -631,6 +785,9 @@ class OAuthStore:
                 label=label,
                 now=now,
             )
+        if did_prune:
+            self._last_prune_at = now
+        return result
 
     def verify_token(self, plaintext: str) -> TokenRecord | None:
         """Validate a bearer token and return its active record (or None)."""
@@ -829,7 +986,12 @@ class OAuthStore:
     ) -> tuple[str, TokenRecord] | None:
         """Atomically revoke an active refresh token and mint a replacement."""
         now = self._clock()
+        did_prune = False
+        rotated: tuple[str, TokenRecord] | None = None
         with self._transaction() as conn:
+            if self._should_periodic_prune(now):
+                self._prune_expired_in_tx(conn, now=now)
+                did_prune = True
             row = conn.execute(
                 """
                 SELECT t.expires_at
@@ -843,21 +1005,20 @@ class OAuthStore:
                 """,
                 (old_token_hash, client_id),
             ).fetchone()
-            if row is None:
-                return None
-            if row["expires_at"] is not None and float(row["expires_at"]) <= now:
-                return None
-            cur = conn.execute(
-                "UPDATE tokens SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL",
-                (now, old_token_hash),
-            )
-            if cur.rowcount != 1:
-                return None
-            return self._insert_token(
-                conn,
-                token_type=TokenKind.REFRESH,
-                client_id=client_id,
-                ttl_seconds=refresh_ttl_seconds,
-                label="",
-                now=now,
-            )
+            if row is not None and (row["expires_at"] is None or float(row["expires_at"]) > now):
+                cur = conn.execute(
+                    "UPDATE tokens SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL",
+                    (now, old_token_hash),
+                )
+                if cur.rowcount == 1:
+                    rotated = self._insert_token(
+                        conn,
+                        token_type=TokenKind.REFRESH,
+                        client_id=client_id,
+                        ttl_seconds=refresh_ttl_seconds,
+                        label="",
+                        now=now,
+                    )
+        if did_prune:
+            self._last_prune_at = now
+        return rotated
