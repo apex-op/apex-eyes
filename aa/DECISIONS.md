@@ -23,3 +23,21 @@ Durable product, architecture, and security decisions. Append-only; record super
 5. **Companion `DESIGN.md` not needed.**
    - *Decision:* Omit `DESIGN.md` for V1.
    - *Rationale:* `apex-eyes` is a headless daemon and admin CLI plus a single minimal injected status pill inside third-party web UIs rather than a standalone graphical application.
+
+## 2026-12-28 — Fast Lab (Live Host & Browser Gate Verification)
+
+6. **Static pre-registered OAuth 2.1 confirmed against live Gemini `+ Custom` connector.**
+   - *Decision:* Keep static pre-registered OAuth 2.1 (`404` on `/oauth/register`) with procedural exact-match `redirect_uri` registration; log/surface rejected `redirect_uri` values cleanly during pairing so the exact Gemini callback URI can be registered on first live handshake if not displayed in the UI modal.
+   - *Rationale:* Live verification on `gemini.google.com/customize/connectors` confirmed `+ Custom` ("Connect to an MCP server") accepts MCP server URL, Client ID, and Client Secret directly without Dynamic Client Registration.
+
+7. **Tailscale `1.106.6` Funnel post-stop cleanup must tolerate an already-removed `:443` handler.**
+   - *Decision:* Run `tailscale funnel --https=443 8788` in the foreground under `apex-eyes-funnel.service`, and make post-stop cleanup tolerant of a missing handler (e.g., `ExecStopPost=-/usr/bin/tailscale funnel --https=443 off`) rather than failing unit stop when foreground exit already tore down `:443`.
+   - *Rationale:* Live testing on `apex-mini` (`tailscale 1.106.6`) verified Funnel ACLs and HTTPS cert provisioning, showed foreground exit automatically removes the `:443` handler, showed `--https=443 off` exits non-zero when no handler exists, and confirmed `tailscale funnel reset` exits `0` idempotently.
+
+8. **Jailed read-only `git` requires explicit `safe.directory`, and linked worktree `.git` mounts stay outside `/home/apexdev`.**
+   - *Decision:* Pass explicit `-c safe.directory=<mounted-repo>` on all read-only `git` subprocess invocations (`UNIT-2`), and for linked git worktrees bind-mount the parent `.git` directory read-only under `/workspace-git/<slug>` with `GIT_DIR`/`GIT_WORK_TREE` (`UNIT-2`/`UNIT-3`) instead of exposing paths under `/home/apexdev`.
+   - *Rationale:* Live `systemd-run` (`systemd 257`, `DynamicUser=yes`, `SupplementaryGroups=apexdev`, `ProtectHome=tmpfs`, `BindReadOnlyPaths=...:norbind`) confirmed `/home/apexdev` is completely hidden, mounted `@dev` repos are readable and strictly `Read-only file system`, and cross-user `git status` succeeds with `safe.directory` set.
+
+9. **Gemini Web `browser-badge/` anchors on semantic `data-testid` attributes instead of CSS classes.**
+   - *Decision:* Locate the Gemini assistant response action row via the shared parent container of `button[data-testid="response-copy-button"]` and `button[data-testid="response-regenerate-button"]` (with `aria-label` fallback), avoiding any reliance on obfuscated StyleX classes.
+   - *Rationale:* Live DevTools inspection of `gemini.google.com` confirmed StyleX obfuscated class names (`x...`) alongside stable semantic `data-testid` anchors on the reply action buttons.
