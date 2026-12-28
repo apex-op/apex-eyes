@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "apex-eyes",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Toolbar widget displaying live apex-eyes status, mounted repositories, and a two-click global Funnel kill switch.",
   "permissions": [
     "storage"
