@@ -10,7 +10,7 @@ State directory (`<state-dir>`): `aa/`.
 ## Non-Negotiable Repo Invariants (from `SPEC.md`)
 1. **Strict read-only MCP surface:** Zero write, edit, patch, delete, shell-execution, or git-mutating code paths in the MCP server or tool layer. Mounted workspaces are read-only (`MS_RDONLY`).
 2. **Zero `apexdev` privilege escalation:** Never assume or require `sudo` for `apexdev`, never use `tailscale --operator=apexdev`, and never loosen `/home/apexdev` permissions (stays `700 apexdev:apexdev`). Privileged install/lifecycle actions belong to `apexadmin` via `/usr/local/sbin/apex-eyes` and `systemd`.
-3. **Zero inbound macOS listeners:** `apex-air` never runs an inbound server or listener; `browser-badge/` only initiates outbound `POST /shutdown` to the configured `apex-eyes` origin upon explicit two-click confirmation.
+3. **Zero inbound macOS listeners:** `apex-air` never runs an inbound server or listener; `browser-badge/` makes zero background network calls and only initiates outbound requests to the configured `apex-eyes` origin upon explicit user action (on-demand `GET /status` when the user opens the toolbar popup, and `POST /shutdown` upon explicit two-click confirmation, both authenticated with a `kill-only` token).
 4. **Zero telemetry:** No analytics, crash reporters, external CDN fetches, or cloud relays. Daemon sockets bind `127.0.0.1:8788` only (`IPAddressDeny=any`, `IPAddressAllow=localhost`).
 5. **No sensitive inventory in tracked files:** Never commit real IP addresses, MAC addresses, tailnet FQDNs, personal usernames, tokens, or secrets. Use placeholders only: `<APEX_MINI_TS_FQDN>`, `<APEX_MINI_TS_IP>`, `<MAC_USER>`, `<OAUTH_REDIRECT_URI>`.
 
@@ -37,6 +37,8 @@ Stop and escalate to the Operator before proceeding if a change would:
 - **Dev / run commands:**
   - Sync dev environment: `uv sync --offline --python /usr/bin/python3`
   - Run canonical check gate: `bash scripts/check.sh`
-  - Run daemon locally (loopback only): `uv run --offline --frozen python -m apex_eyes`
+  - Run daemon locally (loopback only): `APEX_EYES_DB_PATH=/tmp/apex-eyes-dev.sqlite3 uv run --offline --frozen python -m apex_eyes` (`/var/lib/apex-eyes/oauth.sqlite3` remains the strict production default).
 - **Version / changelog sources:** `pyproject.toml` (`project.version`) and `src/apex_eyes/__init__.py` (`__version__`); `CHANGELOG.md` `TBD`.
-- **Release / install steps:** `TBD` (to be populated when `UNIT-3` and `UNIT-4` add deploy/uninstall scripts, `systemd` units, `apex-air` wrappers, and unpacked extension load docs).
+- **Release / install steps:**
+  - `apex-mini` (`apexadmin`): one-time `ufw allow in on tailscale0 to any port 443 proto tcp` + Tailscale ACL allowing `apex-air` -> `apex-mini:443`; install via absolute path `sudo /home/apexdev/dev/apex-eyes/deploy/install.sh --uv-bin /home/apexdev/.local/bin/uv` (preserves `/home/apexdev` `700`); manage lifecycle/clients via `/usr/local/sbin/apex-eyes`; uninstall via `sudo /home/apexdev/dev/apex-eyes/deploy/uninstall.sh`.
+  - `apex-air` (`macOS`): source `deploy/apex-air/apex-eyes.zsh` in `~/.zshrc` and load unpacked `browser-badge/` in `brave://extensions`.
