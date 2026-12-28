@@ -20,3 +20,4 @@
 - UNIT-11 · 2026-12-28 · Hardened Brave MV3 widget async races (statusRequestSeq & runId), orphaned host permission revocation via chrome.permissions.getAll(), honest HTTP 503 reporting, stale auth-error recovery, accessibility (Escape preventDefault, aria-live="polite", immediate focus restoration on Save collapse, initial hidden settings panel), and overlapping Save/Clear + chrome.storage.local error guards with offline tests (89/89 passing) · review ACCEPT (round 2)
 - GATE · 2026-12-28 · Live re-verification on apex-mini & apex-air (post-hardening) passed after installing root-owned /usr/local/bin/uv and re-deploying · Go
 - RELEASE · 2026-12-28 · v1.0.0 · initial V1 release (OAuth 2.1 read-only MCP daemon, admin CLI/systemd jail, & toolbar-first Brave MV3 widget)
+- UNIT-12 · 2026-12-28 · create paste-safe docs/PROJECT_CARD.md for v1.0.0 · fast path (docs)
