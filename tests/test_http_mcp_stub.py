@@ -1,0 +1,371 @@
+"""HTTP hardening, token-type isolation, /shutdown, and Streamable HTTP MCP stub tests."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from apex_eyes.app import SecurityHardeningMiddleware, create_app
+from apex_eyes.config import Settings
+from apex_eyes.storage import OAuthStore
+
+
+@asynccontextmanager
+async def run_lifespan(app: ASGIApp) -> AsyncIterator[None]:
+    """Drive ASGI lifespan startup/shutdown cleanly for httpx.ASGITransport tests."""
+    startup_complete = asyncio.Event()
+    shutdown_trigger = asyncio.Event()
+    shutdown_complete = asyncio.Event()
+    lifespan_error: list[BaseException] = []
+
+    async def receive() -> Message:
+        if not startup_complete.is_set():
+            return {"type": "lifespan.startup"}
+        await shutdown_trigger.wait()
+        return {"type": "lifespan.shutdown"}
+
+    async def send(message: Message) -> None:
+        msg_type = message["type"]
+        if msg_type == "lifespan.startup.complete":
+            startup_complete.set()
+        elif msg_type == "lifespan.shutdown.complete":
+            shutdown_complete.set()
+        elif msg_type in {"lifespan.startup.failed", "lifespan.shutdown.failed"}:
+            lifespan_error.append(RuntimeError(str(message.get("message", msg_type))))
+            startup_complete.set()
+            shutdown_complete.set()
+
+    async def _run_app() -> None:
+        await app({"type": "lifespan", "asgi": {"version": "3.0"}}, receive, send)
+
+    task: asyncio.Task[None] = asyncio.create_task(_run_app())
+    await startup_complete.wait()
+    if lifespan_error:
+        await task
+        raise lifespan_error[0]
+    try:
+        yield
+    finally:
+        shutdown_trigger.set()
+        await shutdown_complete.wait()
+        await task
+        if lifespan_error:
+            raise lifespan_error[0]
+
+
+def _parse_mcp_response(resp: httpx.Response) -> dict[str, Any]:
+    """Parse either direct JSON or SSE `data:` frame returned by Streamable HTTP MCP."""
+    content_type = resp.headers.get("content-type", "")
+    if content_type.startswith("application/json"):
+        data: dict[str, Any] = resp.json()
+        return data
+    for line in resp.text.splitlines():
+        if line.startswith("data:"):
+            parsed: dict[str, Any] = json.loads(line[len("data:") :].strip())
+            return parsed
+    raise AssertionError(f"No JSON/SSE payload found in MCP response: {resp.text!r}")
+
+
+def test_settings_rejects_non_loopback_and_invalid_values() -> None:
+    for bad_host in ("0.0.0.0", "not-loopback.example", "example.com"):  # noqa: S104
+        with pytest.raises(ValueError, match="loopback"):
+            Settings(host=bad_host)
+
+    with pytest.raises(ValueError, match="port"):
+        Settings(port=0)
+    with pytest.raises(ValueError, match="trailing slash"):
+        Settings(public_origin="https://apex-eyes.example/")
+    with pytest.raises(ValueError, match="wildcards"):
+        Settings(allowed_hosts=frozenset({"*.example"}))
+
+    env_settings = Settings.from_env(
+        {
+            "APEX_EYES_HOST": "127.0.0.1",
+            "APEX_EYES_PORT": "8788",
+            "APEX_EYES_PUBLIC_ORIGIN": "https://apex-eyes.example",
+        }
+    )
+    assert "apex-eyes.example" in env_settings.allowed_hosts
+    assert "127.0.0.1:8788" in env_settings.allowed_hosts
+
+
+@pytest.mark.anyio
+async def test_host_header_validation_body_caps_and_no_wildcard_cors(tmp_path: Path) -> None:
+    settings = Settings(
+        db_path=tmp_path / "oauth.sqlite3",
+        public_origin="https://apex-eyes.example",
+    )
+    store = OAuthStore(settings.db_path)
+    app = create_app(settings, store=store)
+
+    try:
+        # 1. Missing Host, duplicate Host, and duplicate Content-Length -> 400 (raw ASGI scope).
+        async def raw_http_status(
+            headers: list[tuple[bytes, bytes]],
+            *,
+            method: str = "GET",
+            path: str = "/healthz",
+        ) -> int:
+            sent_messages: list[Message] = []
+
+            async def empty_receive() -> Message:
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def capture_send(msg: Message) -> None:
+                sent_messages.append(msg)
+
+            await app(
+                {
+                    "type": "http",
+                    "asgi": {"version": "3.0"},
+                    "http_version": "1.1",
+                    "method": method,
+                    "scheme": "http",
+                    "path": path,
+                    "raw_path": path.encode("ascii"),
+                    "query_string": b"",
+                    "headers": headers,
+                },
+                empty_receive,
+                capture_send,
+            )
+            return int(sent_messages[0]["status"])
+
+        assert await raw_http_status([]) == 400
+        assert (
+            await raw_http_status(
+                [
+                    (b"host", b"127.0.0.1:8788"),
+                    (b"host", b"127.0.0.1:8788"),
+                ]
+            )
+            == 400
+        )
+        assert (
+            await raw_http_status(
+                [
+                    (b"host", b"127.0.0.1:8788"),
+                    (b"content-length", b"0"),
+                    (b"content-length", b"0"),
+                ],
+                method="POST",
+                path="/oauth/token",
+            )
+            == 400
+        )
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8788",
+        ) as http:
+            # 2. Disallowed Host header -> 421.
+            bad_host = await http.get("/healthz", headers={"Host": "attacker.example"})
+            assert bad_host.status_code == 421
+
+            # 3. Valid /healthz -> 200 and zero wildcard CORS.
+            ok = await http.get("/healthz")
+            assert ok.status_code == 200
+            assert ok.json() == {"status": "ok"}
+            assert ok.headers.get("access-control-allow-origin") != "*"
+
+            # 4. >64 KiB Content-Length body -> 413.
+            oversized = b"x" * (settings.max_body_bytes + 1)
+            cl_resp = await http.post("/oauth/token", content=oversized)
+            assert cl_resp.status_code == 413
+
+            # 5. >64 KiB chunked/streamed body (no Content-Length) -> 413.
+            async def chunked_body() -> AsyncIterator[bytes]:
+                chunk = b"y" * 8192
+                for _ in range(9):  # 72 KiB > 64 KiB
+                    yield chunk
+
+            stream_resp = await http.post("/oauth/token", content=chunked_body())
+            assert stream_resp.status_code == 413
+    finally:
+        store.close()
+
+
+@pytest.mark.anyio
+async def test_concurrency_cap_returns_503_when_saturated(tmp_path: Path) -> None:
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_inner(scope: Scope, receive: Receive, send: Send) -> None:
+        _ = (scope, receive)
+        entered.set()
+        await release.wait()
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"access-control-allow-origin", b"*"),  # Middleware must strip wildcard CORS.
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": b'{"ok":true}', "more_body": False})
+
+    settings = Settings(
+        db_path=tmp_path / "oauth.sqlite3",
+        max_concurrent_requests=1,
+    )
+    wrapped = SecurityHardeningMiddleware(slow_inner, settings=settings)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=wrapped),
+        base_url="http://127.0.0.1:8788",
+    ) as http:
+        first_task = asyncio.create_task(http.get("/slow"))
+        await entered.wait()
+
+        second_resp = await http.get("/slow")
+        assert second_resp.status_code == 503
+
+        release.set()
+        first_resp = await first_task
+        assert first_resp.status_code == 200
+        assert "access-control-allow-origin" not in first_resp.headers
+
+
+@pytest.mark.anyio
+async def test_token_isolation_shutdown_and_mcp_streamable_http_stub(tmp_path: Path) -> None:
+    shutdown_called = False
+
+    def on_shutdown() -> None:
+        nonlocal shutdown_called
+        shutdown_called = True
+
+    settings = Settings(
+        db_path=tmp_path / "oauth.sqlite3",
+        public_origin="https://apex-eyes.example",
+    )
+    store = OAuthStore(settings.db_path)
+    created = store.create_client("Gemini", ["https://client.example/cb"])
+    access_token, _ = store.issue_token(
+        token_type="access",
+        client_id=created.client.client_id,
+        ttl_seconds=3600,
+    )
+    refresh_token, _ = store.issue_token(
+        token_type="refresh",
+        client_id=created.client.client_id,
+        ttl_seconds=3600,
+    )
+    kill_token, _ = store.issue_token(token_type="kill", label="browser-badge")
+
+    app = create_app(settings, store=store, on_shutdown=on_shutdown)
+
+    expected_www_auth = (
+        f'Bearer resource_metadata="{settings.public_origin}/.well-known/oauth-protected-resource"'
+    )
+    mcp_headers = {
+        "Authorization": f"Bearer {access_token}",
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+    }
+
+    try:
+        async with (
+            run_lifespan(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url=settings.public_origin,
+                follow_redirects=False,
+            ) as http,
+        ):
+            # Unauthenticated /mcp -> 401 with RFC 9728 WWW-Authenticate header.
+            no_auth = await http.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"})
+            assert no_auth.status_code == 401
+            assert no_auth.headers["www-authenticate"] == expected_www_auth
+
+            # Kill token and refresh token strictly rejected on /mcp.
+            for wrong_token in (kill_token, refresh_token):
+                rejected = await http.post(
+                    "/mcp",
+                    headers={**mcp_headers, "Authorization": f"Bearer {wrong_token}"},
+                    json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                )
+                assert rejected.status_code == 401
+                assert rejected.headers["www-authenticate"] == expected_www_auth
+
+            # Access token works on /mcp Streamable HTTP initialize + tools/list (no 307 redirect!).
+            init_resp = await http.post(
+                "/mcp",
+                headers=mcp_headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": {"name": "test-client", "version": "1.0.0"},
+                    },
+                },
+            )
+            assert init_resp.status_code == 200
+            init_payload = _parse_mcp_response(init_resp)
+            assert init_payload["result"]["serverInfo"]["name"] == "apex-eyes"
+            session_id = init_resp.headers.get("mcp-session-id")
+            assert session_id
+
+            session_headers = {**mcp_headers, "mcp-session-id": session_id}
+            notif_resp = await http.post(
+                "/mcp",
+                headers=session_headers,
+                json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+            )
+            assert notif_resp.status_code in {200, 202}
+
+            list_resp = await http.post(
+                "/mcp",
+                headers=session_headers,
+                json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            )
+            assert list_resp.status_code == 200
+            list_payload = _parse_mcp_response(list_resp)
+            assert list_payload["result"]["tools"] == []
+
+            # Access and refresh tokens strictly rejected on POST /shutdown (403).
+            for wrong_token in (access_token, refresh_token):
+                shut_bad = await http.post(
+                    "/shutdown",
+                    headers={"Authorization": f"Bearer {wrong_token}"},
+                )
+                assert shut_bad.status_code == 403
+                assert shutdown_called is False
+
+            # Missing/unknown token rejected on POST /shutdown (401).
+            assert (await http.post("/shutdown")).status_code == 401
+            assert (
+                await http.post("/shutdown", headers={"Authorization": "Bearer unknown"})
+            ).status_code == 401
+
+            # Revoked client's existing access token rejected on /mcp (401).
+            assert store.revoke_client(created.client.client_id) is True
+            revoked_mcp = await http.post(
+                "/mcp",
+                headers=session_headers,
+                json={"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}},
+            )
+            assert revoked_mcp.status_code == 401
+
+            # Dedicated kill-only token succeeds on POST /shutdown and triggers callback.
+            shut_ok = await http.post(
+                "/shutdown",
+                headers={"Authorization": f"Bearer {kill_token}"},
+            )
+            assert shut_ok.status_code == 200
+            assert shut_ok.json() == {"status": "shutting_down"}
+            assert shutdown_called is True
+    finally:
+        store.close()

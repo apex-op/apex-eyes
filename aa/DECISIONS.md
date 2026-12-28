@@ -41,3 +41,13 @@ Durable product, architecture, and security decisions. Append-only; record super
 9. **Gemini Web `browser-badge/` anchors on semantic `data-testid` attributes instead of CSS classes.**
    - *Decision:* Locate the Gemini assistant response action row via the shared parent container of `button[data-testid="response-copy-button"]` and `button[data-testid="response-regenerate-button"]` (with `aria-label` fallback), avoiding any reliance on obfuscated StyleX classes.
    - *Rationale:* Live DevTools inspection of `gemini.google.com` confirmed StyleX obfuscated class names (`x...`) alongside stable semantic `data-testid` anchors on the reply action buttons.
+
+## 2026-12-28 — `UNIT-1` (Scaffold, Static OAuth 2.1, & Streamable HTTP Stub)
+
+10. **Verified `mcp 2.4.1` `MCPServer.streamable_http_app` behind outer pure-ASGI hardening middleware.**
+    - *Decision:* Lock `mcp >= 2.4,<3` (verified on `2.4.1` with Debian 13 system `Python 3.13.5`, confirming #3), delegate `/mcp` directly to `MCPServer.streamable_http_app(streamable_http_path="/mcp", transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))` without Starlette `Mount` trailing-slash redirects, run `mcp_server.session_manager.run()` inside the outer Starlette `lifespan`, and enforce strict single-`Host` allow-list validation, `64 KiB` body caps (both `Content-Length` and streamed chunks), bounded concurrency (`32`), and zero wildcard CORS uniformly in an outer pure-ASGI middleware.
+    - *Rationale:* Avoids `BaseHTTPMiddleware` SSE/streaming buffering bugs, prevents `307` redirects on `POST /mcp`, and ensures Tailscale Funnel `Host` headers are validated consistently across `/mcp`, `/oauth/*`, `/.well-known/*`, `/shutdown`, and `/healthz` without conflicting SDK `Origin` checks.
+
+11. **OAuth discovery aliases, global pairing lockout, Chromium-safe pairing-form CSP, and `UNIT-3` CLI boundary.**
+    - *Decision:* Serve RFC 9728 protected-resource metadata at both `/.well-known/oauth-protected-resource` and `/.well-known/oauth-protected-resource/mcp`; enforce the 5-failure / 15-minute pairing-code lockout globally in SQLite; set `form-action 'self' https: http:` on the `/oauth/authorize` pairing form (keeping `form-action 'none'` on error pages); and keep `UNIT-1` focused on typed `OAuthStore` methods while deferring all `/usr/local/sbin/apex-eyes` admin CLI subcommands to `UNIT-3`.
+    - *Rationale:* Matches MCP Streamable HTTP path-scoped discovery, prevents `client_id`/loopback-IP throttling bypass behind Funnel, allows Chromium/Brave cross-origin `302` OAuth callbacks after `<form method="post">` submission without relaxing `javascript:`/`data:` restrictions, and avoids splitting CLI ergonomics across two units.

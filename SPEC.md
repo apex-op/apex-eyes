@@ -82,11 +82,11 @@ Give browser-based LLM threads (`gemini.google.com` primary, with procedural dro
   - `/home/apexdev/dev/apex-eyes`: `775 apexdev:apexdev`.
 - **Placeholders only in tracked files:** `<APEX_MINI_TS_FQDN>`, `<APEX_MINI_TS_IP>`, `<MAC_USER>`, `<OAUTH_REDIRECT_URI>`. Zero real IPs, MACs, tailnet FQDNs, personal usernames, or secrets.
 
-### Unverified Contracts (`TBD` — Verify in Pre-`UNIT-1` `Fast Lab`)
-1. Consumer `gemini.google.com/customize/connectors` `+ Custom` connector visibility and exact OAuth redirect URI shape.
-2. `tailscale 1.106.6` Funnel ACL readiness on the tailnet, TLS certificate issuance, and deterministic teardown behavior (`--https=443 off` vs. `reset` vs. foreground `SIGTERM`).
-3. Live `systemd 257` `ProtectHome=tmpfs` + `BindReadOnlyPaths=/home/apexdev/dev/<slug>:/workspace/<slug>:norbind` across the `@dev` `btrfs` subvolume under `User=apexeyes` (supplementary group `apexdev`), plus linked git worktree parent `.git` mount visibility.
-4. Live `gemini.google.com` (and optional `claude.ai`) assistant response action-row DOM anchors for `browser-badge/`.
+### Verified External Contracts (Fast Lab Completed; Remaining Milestone Gate Checks)
+1. **Gemini Web `+ Custom` connector (`aa/DECISIONS.md` #6):** Verified live on `gemini.google.com/customize/connectors` — `+ Custom` accepts MCP server URL, static `client_id`, and `client_secret` directly without DCR; `/oauth/authorize` logs sanitized rejected `redirect_uri` values on first handshake if needed. Remaining Milestone Gate runtime confirmation: live `>1h` refresh-token renewal and 5-second idempotent authorization-code retry behavior against the deployed daemon.
+2. **Tailscale `1.106.6` Funnel (`aa/DECISIONS.md` #7):** Verified Funnel ACL readiness, HTTPS cert provisioning, and foreground `tailscale funnel --https=443 8788` teardown behavior (`ExecStopPost=-/usr/bin/tailscale funnel --https=443 off` tolerates an already-removed `:443` handler).
+3. **`systemd 257` sandbox over `@dev` `btrfs` (`aa/DECISIONS.md` #8):** Verified `ProtectHome=tmpfs` + `BindReadOnlyPaths=/home/apexdev/dev/<slug>:/workspace/<slug>:norbind` under `DynamicUser=yes` / `User=apexeyes` (`SupplementaryGroups=apexdev`), with `/home/apexdev` hidden, mounted repos strictly `Read-only file system`, cross-user `git` working via explicit `-c safe.directory=<mounted-repo>`, and linked worktree `.git` mounts kept under `/workspace-git/<slug>`.
+4. **Gemini Web DOM anchors (`aa/DECISIONS.md` #9):** Verified stable semantic `data-testid` anchors (`response-copy-button` / `response-regenerate-button`, with `aria-label` fallback) instead of obfuscated StyleX classes.
 
 ---
 
@@ -103,9 +103,9 @@ Give browser-based LLM threads (`gemini.google.com` primary, with procedural dro
 
 ## 5. Provisional Technical Defaults (Verify / Challenge Before Coding)
 
-- **Python & MCP HTTP stack:**
-  - Python `>= 3.13` (Debian 13 system `Python 3.13.5` for `/opt/apex-eyes/.venv` so the interpreter remains accessible under `ProtectHome=tmpfs`, compatible with `3.14`); `uv` for local development.
-  - `mcp >= 2.4,<3` (`MCPServer` Streamable HTTP) mounted behind an ASGI/Starlette application enforcing a `64 KiB` request body cap, strict `Host` header validation, no wildcard CORS, and custom static OAuth 2.1 + `POST /shutdown` routes.
+- **Python & MCP HTTP stack (verified in `UNIT-1`):**
+  - Python `>= 3.13` (verified on Debian 13 system `Python 3.13.5` for `/opt/apex-eyes/.venv` so the interpreter remains accessible under `ProtectHome=tmpfs`, compatible with `3.14`); `uv` for local development.
+  - `mcp >= 2.4,<3` (verified against `mcp 2.4.1` `MCPServer` Streamable HTTP) wrapped in a pure-ASGI/Starlette application enforcing a `64 KiB` request body cap, strict `Host` header validation, bounded concurrency, no wildcard CORS, custom static OAuth 2.1 routes, and `POST /shutdown`.
 - **Storage & cryptography:**
   - Stdlib `sqlite3` (WAL mode, explicit schema versioning).
   - Stdlib `hashlib` (`scrypt` for `client_secret`s, `sha256` for high-entropy tokens/codes), `hmac.compare_digest`, and `secrets`.
@@ -134,11 +134,11 @@ Give browser-based LLM threads (`gemini.google.com` primary, with procedural dro
   - `MemoryMax=512M`, `CPUQuota=50%`, `RuntimeMaxSec=7200`.
   - `ProtectHome=tmpfs`, `ProtectSystem=strict`, `PrivateTmp=yes`, `PrivateDevices=yes`, `NoNewPrivileges=yes`.
   - `IPAddressDeny=any`, `IPAddressAllow=localhost`.
-- **Four Unproven Assumptions (verify in `Fast Lab` before `UNIT-1`):**
-  1. Consumer Gemini Web `+ Custom` connector availability and exact OAuth redirect URI format.
-  2. `tailscale 1.106.6` Funnel ACL readiness, cert provisioning, and clean teardown mechanism.
-  3. `systemd 257` `ProtectHome=tmpfs` + `BindReadOnlyPaths` over `@dev` `btrfs` under `User=apexeyes` (group `apexdev`) + linked worktree `.git` visibility.
-  4. Live `gemini.google.com` response action-row DOM anchors for `browser-badge/`.
+- **Fast Lab Verification Status (`aa/DECISIONS.md` #6–#9):**
+  1. Consumer Gemini Web `+ Custom` connector static OAuth support: **verified** (live `>1h` refresh and 5s idempotent code retry remain Milestone Gate runtime checks).
+  2. `tailscale 1.106.6` Funnel ACL readiness, cert provisioning, and foreground teardown: **verified**.
+  3. `systemd 257` `ProtectHome=tmpfs` + `BindReadOnlyPaths` over `@dev` `btrfs` + cross-user `git` (`safe.directory`) + `/workspace-git/<slug>` linked worktree `.git` strategy: **verified**.
+  4. Live `gemini.google.com` response action-row semantic `data-testid` anchors for `browser-badge/`: **verified**.
 
 ---
 

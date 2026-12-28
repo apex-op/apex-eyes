@@ -1,0 +1,159 @@
+"""Runtime configuration for apex-eyes."""
+
+from __future__ import annotations
+
+import os
+import secrets
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import urlsplit
+
+LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost"})
+
+# Justified DoS/memory caps (see SPEC.md §5).
+DEFAULT_MAX_BODY_BYTES = 65_536  # 64 KiB cap on incoming HTTP payloads
+DEFAULT_MAX_CONCURRENT_REQUESTS = 32  # Bounded in-flight concurrency guard
+
+
+def _validate_public_origin(origin: str) -> str:
+    if not origin or origin.endswith("/"):
+        raise ValueError("public_origin must be a valid origin without a trailing slash")
+    parsed = urlsplit(origin)
+    if parsed.scheme not in {"http", "https"}:
+        raise ValueError("public_origin scheme must be 'http' or 'https'")
+    if not parsed.netloc or not parsed.hostname:
+        raise ValueError("public_origin must include a host")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("public_origin must not include credentials")
+    if parsed.path or parsed.query or parsed.fragment:
+        raise ValueError("public_origin must not include a path, query, or fragment")
+    return origin
+
+
+def _derive_allowed_hosts(public_origin: str, port: int) -> frozenset[str]:
+    parsed = urlsplit(public_origin)
+    hosts: set[str] = {
+        "127.0.0.1",
+        f"127.0.0.1:{port}",
+        "localhost",
+        f"localhost:{port}",
+        "[::1]",
+        f"[::1]:{port}",
+    }
+    if parsed.netloc:
+        hosts.add(parsed.netloc.lower())
+    if parsed.hostname:
+        hostname = parsed.hostname.lower()
+        if ":" in hostname and not hostname.startswith("["):
+            hostname = f"[{hostname}]"
+        hosts.add(hostname)
+        default_port = 443 if parsed.scheme == "https" else 80
+        hosts.add(f"{hostname}:{parsed.port or default_port}")
+    return frozenset(hosts)
+
+
+def _parse_int_env(env: Mapping[str, str], key: str, default: int) -> int:
+    raw = env.get(key)
+    if raw is None or raw == "":
+        return default
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{key} must be an integer") from exc
+
+
+@dataclass(frozen=True, slots=True)
+class Settings:
+    """Validated immutable configuration for the apex-eyes daemon."""
+
+    host: str = "127.0.0.1"
+    port: int = 8788
+    db_path: Path = Path("/var/lib/apex-eyes/oauth.sqlite3")
+    public_origin: str = "http://127.0.0.1:8788"
+    allowed_hosts: frozenset[str] = field(default_factory=frozenset)
+    max_body_bytes: int = DEFAULT_MAX_BODY_BYTES
+    max_concurrent_requests: int = DEFAULT_MAX_CONCURRENT_REQUESTS
+    access_token_ttl_seconds: int = 3600
+    refresh_token_ttl_seconds: int = 60 * 86400
+    pairing_code_ttl_seconds: int = 120
+    auth_code_ttl_seconds: int = 120
+    auth_code_idempotency_seconds: int = 5
+    pairing_max_failures: int = 5
+    pairing_lockout_seconds: int = 900
+    csrf_secret: bytes = field(
+        default_factory=lambda: secrets.token_bytes(32),
+        repr=False,
+        compare=False,
+    )
+
+    def __post_init__(self) -> None:
+        if self.host not in LOOPBACK_HOSTS:
+            raise ValueError(
+                f"host must be a loopback address ({sorted(LOOPBACK_HOSTS)}), got {self.host!r}"
+            )
+        if not (1 <= self.port <= 65535):
+            raise ValueError(f"port must be between 1 and 65535, got {self.port}")
+        _validate_public_origin(self.public_origin)
+
+        if self.max_body_bytes <= 0:
+            raise ValueError("max_body_bytes must be positive")
+        if self.max_concurrent_requests <= 0:
+            raise ValueError("max_concurrent_requests must be positive")
+        for attr in (
+            "access_token_ttl_seconds",
+            "refresh_token_ttl_seconds",
+            "pairing_code_ttl_seconds",
+            "auth_code_ttl_seconds",
+            "auth_code_idempotency_seconds",
+            "pairing_max_failures",
+            "pairing_lockout_seconds",
+        ):
+            if getattr(self, attr) <= 0:
+                raise ValueError(f"{attr} must be positive")
+        if len(self.csrf_secret) < 16:
+            raise ValueError("csrf_secret must be at least 16 bytes")
+
+        if not self.allowed_hosts:
+            derived = _derive_allowed_hosts(self.public_origin, self.port)
+            object.__setattr__(self, "allowed_hosts", derived)
+        else:
+            normalized = frozenset(h.strip().lower() for h in self.allowed_hosts if h.strip())
+            if not normalized:
+                raise ValueError("allowed_hosts cannot be empty")
+            if any("*" in h for h in normalized):
+                raise ValueError("allowed_hosts must not contain wildcards")
+            object.__setattr__(self, "allowed_hosts", normalized)
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
+        """Build validated Settings from environment variables."""
+        source = os.environ if env is None else env
+        host = source.get("APEX_EYES_HOST", "127.0.0.1").strip()
+        port = _parse_int_env(source, "APEX_EYES_PORT", 8788)
+        db_path = Path(source.get("APEX_EYES_DB_PATH", "/var/lib/apex-eyes/oauth.sqlite3"))
+
+        host_for_url = f"[{host}]" if ":" in host else host
+        default_origin = f"http://{host_for_url}:{port}"
+        public_origin = source.get("APEX_EYES_PUBLIC_ORIGIN", default_origin).strip()
+
+        raw_hosts = source.get("APEX_EYES_ALLOWED_HOSTS", "").strip()
+        allowed_hosts: frozenset[str] = (
+            frozenset(h.strip().lower() for h in raw_hosts.split(",") if h.strip())
+            if raw_hosts
+            else frozenset()
+        )
+
+        return cls(
+            host=host,
+            port=port,
+            db_path=db_path,
+            public_origin=public_origin,
+            allowed_hosts=allowed_hosts,
+            max_body_bytes=_parse_int_env(
+                source, "APEX_EYES_MAX_BODY_BYTES", DEFAULT_MAX_BODY_BYTES
+            ),
+            max_concurrent_requests=_parse_int_env(
+                source, "APEX_EYES_MAX_CONCURRENT_REQUESTS", DEFAULT_MAX_CONCURRENT_REQUESTS
+            ),
+        )

@@ -16,7 +16,7 @@ State directory (`<state-dir>`): `aa/`.
 
 ## Workflow & Check Gate
 - Unit workflow state lives in `aa/` (`aa/SESSION.md`, `aa/DECISIONS.md`, `aa/LEDGER.md`, `aa/units/`).
-- Canonical check gate: `bash scripts/check.sh` (**TBD** — to be created and populated in `UNIT-1` when the Python project scaffold lands).
+- Canonical check gate: `bash scripts/check.sh` (runs `ruff check`, `ruff format --check`, `mypy`, `pytest`, and the tracked-repo sensitive-data leak scan).
 
 ## Escalation Triggers (`NEED_DECISION`)
 Stop and escalate to the Operator before proceeding if a change would:
@@ -34,6 +34,9 @@ Stop and escalate to the Operator before proceeding if a change would:
 - **Local env / SDK prerequisites (zero secrets):**
   - `apex-mini`: `Python >= 3.13` (Debian 13 system `Python 3.13.5` for the deployed `/opt/apex-eyes/.venv`), `uv`, `ripgrep`, `git`, `systemd`, `tailscale`.
   - `apex-air`: Brave Browser (for unpacked MV3 `browser-badge/`) and existing `apex-mini-admin` SSH access for operator toggles.
-- **Dev / run commands:** `TBD` (to be populated and verified once `UNIT-1` creates the Python project scaffold and `scripts/check.sh`).
-- **Version / changelog sources:** `TBD` (to be populated when `pyproject.toml` and `CHANGELOG.md` are created).
+- **Dev / run commands:**
+  - Sync dev environment: `uv sync --offline --python /usr/bin/python3`
+  - Run canonical check gate: `bash scripts/check.sh`
+  - Run daemon locally (loopback only): `uv run --offline --frozen python -m apex_eyes`
+- **Version / changelog sources:** `pyproject.toml` (`project.version`) and `src/apex_eyes/__init__.py` (`__version__`); `CHANGELOG.md` `TBD`.
 - **Release / install steps:** `TBD` (to be populated when `UNIT-3` and `UNIT-4` add deploy/uninstall scripts, `systemd` units, `apex-air` wrappers, and unpacked extension load docs).
