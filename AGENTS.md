@@ -42,3 +42,7 @@ Stop and escalate to the Operator before proceeding if a change would:
 - **Release / install steps:**
   - `apex-mini` (`apexadmin`): one-time `ufw allow in on tailscale0 to any port 443 proto tcp`, Tailscale ACL allowing `apex-air` -> `apex-mini:443` with Funnel enabled, and root-owned `uv` binary at `/usr/local/bin/uv` (`sudo install -m 0755 -o root -g root /home/apexdev/.local/bin/uv /usr/local/bin/uv`); install or upgrade via absolute path `sudo /home/apexdev/dev/apex-eyes/deploy/install.sh --uv-bin /usr/local/bin/uv` (preserves `/home/apexdev` `700`); manage lifecycle/clients via `/usr/local/sbin/apex-eyes`; uninstall via `sudo /home/apexdev/dev/apex-eyes/deploy/uninstall.sh`.
   - `apex-air` (`macOS`): source `deploy/apex-air/apex-eyes.zsh` in `~/.zshrc` and load (or click **Reload** after upgrades) unpacked `browser-badge/` in `brave://extensions`.
+- **Post-change sync & operator reminders:**
+  - Keep `README.md` (Upgrade & Troubleshooting) authoritative whenever CLI, auth, or deploy behavior changes so `apex-pipeline` stays a thin pointer with zero command duplication.
+  - When MCP tool schemas/descriptions change (`src/apex_eyes/mcp_server.py` or `src/apex_eyes/tools.py`), remind the Operator that Gemini Web may require a one-time `apex-eyes pair` re-link after upgrading (and an optional check of any Gemini-side skill instructions).
+  - Only when Mac `apex-eyes-*` shortcuts or host boundaries change, flag the corresponding update in `~/dev/agy-config/skills/apex-pipeline/SKILL.md` and `/home/apexdev/dev/apex-agentic-pipeline/LIVE-SETUP.md`.

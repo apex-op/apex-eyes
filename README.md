@@ -178,6 +178,20 @@ APEX_EYES_DB_PATH=/tmp/apex-eyes-dev.sqlite3 uv run --offline --frozen python -m
    sudo /home/apexdev/dev/apex-eyes/deploy/install.sh --uv-bin /usr/local/bin/uv
    ```
 2. On `apex-air`, open `brave://extensions` and click the **Reload** button on the unpacked **apex-eyes** extension.
+3. If the upgrade changed MCP tool schemas or descriptions, Gemini Web may prompt a **one-time** account re-link (`/oauth/authorize`) on next use—mint one code with `sudo /usr/local/sbin/apex-eyes pair`, approve once, and daily Touch ID–only `apex-eyes-on <slug>` toggling resumes automatically.
+
+### Troubleshooting (`apexadmin`)
+`apexdev` has no access to `apex-eyes.service` logs or `/var/lib/apex-eyes/oauth.sqlite3`. Inspect live daemon/OAuth state via `apex-mini-admin`:
+```bash
+# Inspect recent HTTP/MCP/OAuth requests (check for 400/401 vs. expected 200 refresh)
+sudo journalctl -u apex-eyes.service -n 40 --no-pager
+
+# Verify active registered OAuth clients
+sudo /usr/local/sbin/apex-eyes client list
+
+# Mint a single-use pairing code if a client needs one-time re-linking
+sudo /usr/local/sbin/apex-eyes pair
+```
 
 ### Clean Uninstall (Core Bus Untouched)
 ```bash
