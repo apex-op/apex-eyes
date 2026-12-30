@@ -21,3 +21,4 @@
 - GATE · 2026-12-28 · Live re-verification on apex-mini & apex-air (post-hardening) passed after installing root-owned /usr/local/bin/uv and re-deploying · Go
 - RELEASE · 2026-12-28 · v1.0.0 · initial V1 release (OAuth 2.1 read-only MCP daemon, admin CLI/systemd jail, & toolbar-first Brave MV3 widget)
 - UNIT-12 · 2026-12-28 · create paste-safe docs/PROJECT_CARD.md for v1.0.0 · fast path (docs)
+- STATE · 2026-12-30 · Queue UNIT-13 and UNIT-14 for Gemini Web ergonomics, list_workspace hardening, git_status branches, and read-only ref inspection; normalize legacy DECISIONS.md header/bullets for aa-factory contract parity
