@@ -1108,3 +1108,289 @@ async def test_git_status_redacts_secrets_in_local_branch_names_and_subjects(
     assert subject_tok not in status_out
     branch_section = status_out.split("Local branches (most recent, max 8):\n", 1)[1]
     assert "[REDACTED]" in branch_section
+
+
+@pytest.mark.anyio
+async def test_ref_option_injection_syntax_and_non_commit_oids_rejected(tmp_path: Path) -> None:
+    settings, repo = _make_repo(tmp_path)
+    blob_oid = _git(repo, "rev-parse", "HEAD:README.md").strip()
+    tree_oid = _git(repo, "rev-parse", "HEAD^{tree}").strip()
+
+    toolset = ReadOnlyToolset(settings)
+
+    bad_refs = (
+        "",
+        "   ",
+        "main ",
+        " main",
+        "feat name",
+        "-",
+        "--all",
+        "--verify",
+        "-n",
+        "a" * 257,
+        "main\x00extra",
+        "main\nfoo",
+        "main\rfoo",
+        "main\tfoo",
+        "HEAD:.env",
+        "main..HEAD",
+        "HEAD@{0}",
+        "main;id",
+        "main$(id)",
+        blob_oid,
+        tree_oid,
+        "nonexistent-branch-xyz",
+    )
+    for bad_ref in bad_refs:
+        with pytest.raises(ToolError):
+            await toolset.read_file("README.md", ref=bad_ref)
+        with pytest.raises(ToolError):
+            await toolset.list_workspace(ref=bad_ref)
+
+
+@pytest.mark.anyio
+async def test_ref_rejects_symlinks_submodules_and_blocked_historical_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import apex_eyes.tools as tools_mod
+
+    settings, repo = _make_repo(tmp_path)
+    _git(repo, "checkout", "-q", "-b", "feat/history-sec")
+
+    # Commit a 120000 symlink file, 120000 symlink dir, 160000 submodule, and blocked secret files.
+    (repo / "sub").mkdir()
+    (repo / "sub" / "ok.txt").write_text("safe nested\n", encoding="utf-8")
+    os.symlink("/etc/passwd", repo / "escape.link")
+    os.symlink("sub", repo / "symdir")
+    (repo / ".env").write_text("HISTORICAL_ENV=secret1\n", encoding="utf-8")
+    (repo / ".env.prod").write_text("HISTORICAL_ENV=secret2\n", encoding="utf-8")
+    (repo / ".envrc").write_text("export FOO=secret3\n", encoding="utf-8")
+    (repo / "certs").mkdir()
+    (repo / "certs" / "server.pem").write_text("HISTORICAL_PEM\n", encoding="utf-8")
+    (repo / "prod.env").mkdir()
+    (repo / "prod.env" / "creds.txt").write_text("HISTORICAL_DIR_ENV\n", encoding="utf-8")
+    _git(repo, "add", "-f", "-A")
+    _git(
+        repo,
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        "160000,1111111111111111111111111111111111111111,vendor_submod",
+    )
+    _git(repo, "commit", "-q", "-m", "commit symlink, submodule, and secrets")
+
+    # Switch back to clean main so these objects exist ONLY in git history on feat/history-sec.
+    _git(repo, "checkout", "-q", "main")
+    toolset = ReadOnlyToolset(settings)
+
+    # 1. Symlink (120000) and submodule (160000) rejected on direct read_file and list_workspace.
+    with pytest.raises(ToolError, match="Symlinks are not allowed"):
+        await toolset.read_file("escape.link", ref="feat/history-sec")
+    with pytest.raises(ToolError, match="Symlinks are not allowed"):
+        await toolset.list_workspace(path="symdir", ref="feat/history-sec")
+    with pytest.raises(ToolError, match="Path not found at ref"):
+        await toolset.read_file("symdir/ok.txt", ref="feat/history-sec")
+
+    with pytest.raises(ToolError, match="Submodules"):
+        await toolset.read_file("vendor_submod", ref="feat/history-sec")
+    with pytest.raises(ToolError, match="Submodules"):
+        await toolset.list_workspace(path="vendor_submod", ref="feat/history-sec")
+
+    # 2. list_workspace omits symlinks, submodules, and all blocked secret paths.
+    listed = await toolset.list_workspace(ref="feat/history-sec", max_depth=3)
+    assert "sub/ok.txt" in listed
+    assert "escape.link" not in listed
+    assert "symdir" not in listed
+    assert "vendor_submod" not in listed
+    assert ".env" not in listed
+    assert ".envrc" not in listed
+    assert "server.pem" not in listed
+    assert "prod.env" not in listed
+    assert "creds.txt" not in listed
+    assert "[omitted " in listed
+
+    # 3. Blocked paths denied BEFORE any git subprocess is spawned.
+    git_called = False
+
+    async def _fail_if_called(*_args: object, **_kwargs: object) -> object:
+        nonlocal git_called
+        git_called = True
+        raise AssertionError("git should not be executed for blocked paths")
+
+    monkeypatch.setattr(tools_mod, "run_git_readonly", _fail_if_called)
+    monkeypatch.setattr(tools_mod, "stream_git_readonly", _fail_if_called)
+
+    for blocked in (
+        ".env",
+        ".env.prod",
+        ".envrc",
+        "certs/server.pem",
+        "prod.env/creds.txt",
+        ".git/config",
+    ):
+        with pytest.raises(ToolError, match="Access denied"):
+            await toolset.read_file(blocked, ref="feat/history-sec")
+    for blocked_dir in (".git", "prod.env", ".env"):
+        with pytest.raises(ToolError, match="Access denied"):
+            await toolset.list_workspace(path=blocked_dir, ref="feat/history-sec")
+    assert git_called is False
+
+
+@pytest.mark.anyio
+async def test_ref_binary_probe_stateful_pem_branch_redaction_and_git_config_isolation(
+    tmp_path: Path,
+) -> None:
+    settings, repo = _make_repo(tmp_path)
+    sec = _fake_secrets()
+    rsa_begin = "-----" + "BEGIN RSA PRIVATE KEY" + "-----"
+    rsa_end = "-----" + "END RSA PRIVATE KEY" + "-----"
+
+    # Branch name containing a secret token must be redacted in Line-1 stamp.
+    secret_branch = f"feat/{sec['ghp']}"
+    _git(repo, "checkout", "-q", "-b", secret_branch)
+
+    # Binary blob with NUL byte at offset >4 KiB (5,000) after clean line 1.
+    bin_payload = b"line1_looks_like_text\n" + (b"A" * 5_000) + b"\x00" + (b"B" * 4_000)
+    assert len(bin_payload) > BINARY_PROBE_BYTES
+    (repo / "sneaky.bin").write_bytes(bin_payload)
+
+    # Stateful PEM block with 8 KiB chunk-boundary straddling BEGIN marker.
+    pad_line = "P" * 99 + "\n"
+    pad_count = 81
+    prefix_pad = "Q" * 79 + "\n"
+    pem_doc = (
+        (pad_line * pad_count)
+        + prefix_pad
+        + rsa_begin
+        + "\n"
+        + "REF_PEM_SECRET_BODY_LINE\n"
+        + rsa_end
+        + "\n"
+        + "REF_POST_PEM_SAFE\n"
+    )
+    (repo / "pem_ref.txt").write_text(pem_doc, encoding="utf-8")
+    (repo / "notes.txt").write_text(f"TOKEN = '{sec['openai']}'\n", encoding="utf-8")
+    _git(repo, "add", "sneaky.bin", "pem_ref.txt", "notes.txt")
+    _git(repo, "commit", "-q", "-m", "add binary and pem blobs")
+    secret_short = _git(repo, "rev-parse", "HEAD").strip()[:7]
+
+    _git(repo, "checkout", "-q", "main")
+
+    # Malicious .git/config filters, fsmonitor, hooksPath, gpg must be neutralized on ref calls.
+    sentinel = tmp_path / "pwned_ref.marker"
+    evil_script = tmp_path / "evil_ref.sh"
+    evil_script.write_text(f"#!/bin/sh\ntouch {sentinel}\ncat\n", encoding="utf-8")
+    evil_script.chmod(stat.S_IRWXU)
+    with (repo / ".git" / "config").open("a", encoding="utf-8") as fh:
+        fh.write(
+            "\n[core]\n"
+            f"\tfsmonitor = {evil_script}\n"
+            f"\thooksPath = {tmp_path}\n"
+            '[filter "evil_ref"]\n'
+            f"\tclean = {evil_script}\n"
+            f"\tsmudge = {evil_script}\n"
+            f"\tprocess = {evil_script}\n"
+            "\trequired = true\n"
+        )
+    (repo / ".gitattributes").write_text("* filter=evil_ref\n", encoding="utf-8")
+
+    toolset = ReadOnlyToolset(settings)
+
+    # 1. Binary blob rejected even when end_line=1 and NUL sits past 4 KiB (within 8 KiB probe).
+    with pytest.raises(ToolError, match="Binary file rejected"):
+        await toolset.read_file("sneaky.bin", ref=secret_branch, start_line=1, end_line=1)
+
+    # 2. Stateful PEM mid-block redaction across 8 KiB boundary works on ref reads.
+    body_line = pad_count + 3
+    mid_pem = await toolset.read_file(
+        "pem_ref.txt", ref=secret_branch, start_line=body_line, end_line=body_line
+    )
+    assert "REF_PEM_SECRET_BODY_LINE" not in mid_pem
+    assert "[REDACTED:PEM_PRIVATE_KEY]" in mid_pem
+    assert sec["ghp"] not in mid_pem
+    assert mid_pem.splitlines()[0] == (
+        f"[apex-eyes · repo: target · branch: feat/REDACTED@{secret_short}]"
+    )
+
+    after_pem = await toolset.read_file(
+        "pem_ref.txt", ref=secret_branch, start_line=body_line + 2, end_line=body_line + 2
+    )
+    assert "REF_POST_PEM_SAFE" in after_pem
+    assert "[REDACTED:PEM_PRIVATE_KEY]" not in after_pem
+
+    # 3. Uniform secret redaction in body + branch stamp on ref read and ref list.
+    notes_out = await toolset.read_file("notes.txt", ref=secret_branch)
+    assert sec["openai"] not in notes_out
+    assert sec["ghp"] not in notes_out
+    assert "[REDACTED]" in notes_out
+    assert notes_out.splitlines()[0] == (
+        f"[apex-eyes · repo: target · branch: feat/REDACTED@{secret_short}]"
+    )
+
+    list_out = await toolset.list_workspace(ref=secret_branch)
+    assert sec["ghp"] not in list_out
+    assert list_out.splitlines()[0] == (
+        f"[apex-eyes · repo: target · branch: feat/REDACTED@{secret_short}]"
+    )
+    assert not sentinel.exists()
+
+    # 4. Symlinked .git/config fails closed on ref reads and ref listings.
+    outside_cfg = tmp_path / "outside_ref.gitconfig"
+    outside_cfg.write_text("[core]\n\tbare = false\n", encoding="utf-8")
+    (repo / ".git" / "config").unlink()
+    os.symlink(outside_cfg, repo / ".git" / "config")
+    with pytest.raises(ToolError, match="symlinked git config"):
+        await toolset.read_file("notes.txt", ref=secret_branch)
+    with pytest.raises(ToolError, match="symlinked git config"):
+        await toolset.list_workspace(ref=secret_branch)
+    assert not sentinel.exists()
+
+
+@pytest.mark.anyio
+async def test_ref_binary_probe_buffers_short_pipe_reads_before_end_line_stop(
+    tmp_path: Path,
+) -> None:
+    import sys
+
+    ws = tmp_path / "workspace"
+    ws_git = tmp_path / "workspace-git"
+    ws.mkdir()
+    ws_git.mkdir()
+    repo = ws / "trickle"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+
+    fake_oid = "a" * 40
+    blob_oid = "b" * 40
+    # Fake git binary that trickles cat-file output in 1 KiB chunks with a NUL byte at offset 5,000.
+    trickle_git = tmp_path / "trickle_git.py"
+    trickle_git.write_text(
+        f"#!{sys.executable}\n"
+        "import sys, time\n"
+        "args = sys.argv[1:]\n"
+        "if 'rev-parse' in args:\n"
+        f"    sys.stdout.write('{fake_oid}\\n')\n"
+        "elif 'ls-tree' in args:\n"
+        f"    sys.stdout.buffer.write(b'100644 blob {blob_oid}\\tsneaky.bin\\x00')\n"
+        "elif 'cat-file' in args:\n"
+        "    payload = b'first_line_clean\\n' + (b'A' * 5000) + b'\\x00' + (b'B' * 4000)\n"
+        "    for off in range(0, len(payload), 1024):\n"
+        "        sys.stdout.buffer.write(payload[off:off + 1024])\n"
+        "        sys.stdout.buffer.flush()\n"
+        "        time.sleep(0.005)\n",
+        encoding="utf-8",
+    )
+    trickle_git.chmod(stat.S_IRWXU)
+
+    settings = Settings(
+        db_path=tmp_path / "oauth.sqlite3",
+        workspace_root=ws,
+        workspace_git_root=ws_git,
+        git_bin=str(trickle_git),
+    )
+    toolset = ReadOnlyToolset(settings)
+
+    # Even with end_line=1 and 1 KiB pipe chunks, min_first_chunk_bytes=8192 catches the NUL byte.
+    with pytest.raises(ToolError, match="Binary file rejected"):
+        await toolset.read_file("sneaky.bin", repo="trickle", ref="main", start_line=1, end_line=1)

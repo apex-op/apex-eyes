@@ -37,6 +37,10 @@ class WorkspaceError(RuntimeError):
     """Raised when repository discovery, selection, or git execution fails."""
 
 
+class GitTimeoutError(WorkspaceError):
+    """Raised when a read-only git subprocess exceeds its timeout budget."""
+
+
 @dataclass(frozen=True, slots=True)
 class MountedRepo:
     """A validated mounted repository directory under workspace_root."""
@@ -63,6 +67,15 @@ class GitCommandResult:
     stdout: str
     stderr: str
     truncated: bool
+
+
+@dataclass(frozen=True, slots=True)
+class GitStreamResult:
+    """Outcome from a bounded streaming lock-free read-only git command."""
+
+    returncode: int
+    stderr: str
+    stopped_early: bool
 
 
 def validate_slug(slug: str) -> str:
@@ -754,15 +767,12 @@ def _discover_git_filter_names(git_ctx: GitContext) -> tuple[str, ...]:
     return tuple(discovered)
 
 
-async def _run_git_readonly_unlocked(
+async def _build_git_readonly_cmd_and_env(
     settings: Settings,
     git_ctx: GitContext,
     args: Sequence[str],
-    *,
-    timeout_seconds: float,
-    max_stdout_bytes: int,
-) -> GitCommandResult:
-    """Spawn and collect a lock-free read-only git command without semaphore acquisition."""
+) -> tuple[list[str], dict[str, str]]:
+    """Build hardened, lock-free read-only git argv and env with filter neutralization."""
     filter_names = await asyncio.to_thread(_discover_git_filter_names, git_ctx)
 
     cmd: list[str] = [
@@ -858,6 +868,23 @@ async def _run_git_readonly_unlocked(
     if git_ctx.work_tree is not None:
         env["GIT_WORK_TREE"] = str(git_ctx.work_tree)
 
+    return cmd, env
+
+
+async def _run_git_readonly_unlocked(
+    settings: Settings,
+    git_ctx: GitContext,
+    args: Sequence[str],
+    *,
+    timeout_seconds: float,
+    max_stdout_bytes: int,
+) -> GitCommandResult:
+    """Spawn and collect a lock-free read-only git command without semaphore acquisition."""
+    if timeout_seconds <= 0:
+        raise GitTimeoutError("git command timed out.")
+
+    cmd, env = await _build_git_readonly_cmd_and_env(settings, git_ctx, args)
+
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -902,7 +929,7 @@ async def _run_git_readonly_unlocked(
             task.cancel()
         await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
         await proc.wait()
-        raise WorkspaceError(f"git command timed out after {timeout_seconds:.1f}s.") from exc
+        raise GitTimeoutError(f"git command timed out after {timeout_seconds:.1f}s.") from exc
     except BaseException:
         _kill_proc()
         for task in (stdout_task, stderr_task):
@@ -916,6 +943,132 @@ async def _run_git_readonly_unlocked(
         stdout=out_bytes.decode("utf-8", errors="replace"),
         stderr=err_bytes.decode("utf-8", errors="replace"),
         truncated=out_trunc,
+    )
+
+
+async def _stream_git_readonly_unlocked(
+    settings: Settings,
+    git_ctx: GitContext,
+    args: Sequence[str],
+    *,
+    on_chunk: Callable[[bytes], bool],
+    timeout_seconds: float,
+    min_first_chunk_bytes: int,
+    chunk_size: int = 16_384,
+) -> GitStreamResult:
+    """Spawn and stream stdout of a lock-free read-only git command to `on_chunk`."""
+    if timeout_seconds <= 0:
+        raise GitTimeoutError("git command timed out.")
+
+    cmd, env = await _build_git_readonly_cmd_and_env(settings, git_ctx, args)
+
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=str(git_ctx.repo.root),
+            env=env,
+        )
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            raise WorkspaceError(f"git binary not found at {settings.git_bin!r}.") from exc
+        raise WorkspaceError(f"Failed to start git subprocess: {exc.strerror}") from exc
+
+    def _kill_proc() -> None:
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+
+    stderr_task = asyncio.create_task(
+        read_stream_bounded(proc.stderr, DEFAULT_GIT_MAX_STDERR_BYTES, drain_to_eof=True)
+    )
+
+    try:
+
+        async def _stream_all() -> tuple[int, bytes, bool]:
+            stopped_early = False
+            stdout_stream = proc.stdout
+            if stdout_stream is not None:
+                eof = False
+                if min_first_chunk_bytes > 0:
+                    initial_buf = bytearray()
+                    while len(initial_buf) < min_first_chunk_bytes:
+                        part = await stdout_stream.read(min_first_chunk_bytes - len(initial_buf))
+                        if not part:
+                            eof = True
+                            break
+                        initial_buf.extend(part)
+                    if initial_buf and not on_chunk(bytes(initial_buf)):
+                        stopped_early = True
+                        _kill_proc()
+
+                if not eof and not stopped_early:
+                    while True:
+                        chunk = await stdout_stream.read(chunk_size)
+                        if not chunk:
+                            break
+                        if not on_chunk(chunk):
+                            stopped_early = True
+                            _kill_proc()
+                            break
+
+            err_bytes, _err_trunc = await stderr_task
+            returncode = await proc.wait()
+            return returncode, err_bytes, stopped_early
+
+        returncode, err_bytes, stopped_early = await asyncio.wait_for(
+            _stream_all(), timeout=timeout_seconds
+        )
+    except TimeoutError as exc:
+        _kill_proc()
+        stderr_task.cancel()
+        await asyncio.gather(stderr_task, return_exceptions=True)
+        await proc.wait()
+        raise GitTimeoutError(f"git command timed out after {timeout_seconds:.1f}s.") from exc
+    except BaseException:
+        _kill_proc()
+        stderr_task.cancel()
+        await asyncio.gather(stderr_task, return_exceptions=True)
+        await proc.wait()
+        raise
+
+    return GitStreamResult(
+        returncode=returncode,
+        stderr=err_bytes.decode("utf-8", errors="replace"),
+        stopped_early=stopped_early,
+    )
+
+
+async def stream_git_readonly(
+    settings: Settings,
+    git_ctx: GitContext,
+    args: Sequence[str],
+    *,
+    on_chunk: Callable[[bytes], bool],
+    timeout_seconds: float = DEFAULT_GIT_TIMEOUT_SECONDS,
+    min_first_chunk_bytes: int = 0,
+    semaphore: asyncio.Semaphore | None = None,
+) -> GitStreamResult:
+    """Stream stdout chunks from a lock-free hardened read-only git command."""
+    if semaphore is not None:
+        async with semaphore:
+            return await _stream_git_readonly_unlocked(
+                settings,
+                git_ctx,
+                args,
+                on_chunk=on_chunk,
+                timeout_seconds=timeout_seconds,
+                min_first_chunk_bytes=min_first_chunk_bytes,
+            )
+    return await _stream_git_readonly_unlocked(
+        settings,
+        git_ctx,
+        args,
+        on_chunk=on_chunk,
+        timeout_seconds=timeout_seconds,
+        min_first_chunk_bytes=min_first_chunk_bytes,
     )
 
 

@@ -36,10 +36,11 @@ def register_tools(
         description=(
             "[Apex Eyes] List mounted local Git repositories or browse directories inside "
             "the user's mounted codebase (read-only, level-order BFS; defaults to "
-            "max_depth=1 at root and max_depth=2 on subpaths, clamped to 1..5; collapses "
-            "heavy vendor/build/cache dirs unless explicitly targeted via path; skips "
-            "symlinks and blocked secret paths; bounded by 4,000ms wall-clock, 2,500 "
-            "visited entries, and 500 emitted paths)."
+            "max_depth=1 at root and max_depth=2 on subpaths, clamped to 1..5; optional "
+            "ref inspects any branch, tag, or commit SHA read-only without switching "
+            "HEAD; collapses heavy vendor/build/cache dirs unless explicitly targeted via "
+            "path; skips symlinks, submodules, and blocked secret paths; bounded by "
+            "4,000ms wall-clock, 2,500 visited entries, and 500 emitted paths)."
         ),
         annotations=READ_ONLY_ANNOTATIONS,
         structured_output=False,
@@ -49,8 +50,10 @@ def register_tools(
         name="read_file",
         description=(
             "[Apex Eyes] Read a line range from a UTF-8 text file in the user's mounted "
-            "local Git codebase (read-only, max 400 lines / 48 KiB, rejects binaries, "
-            "symlinks, and blocked secret paths, notes files modified <2s ago)."
+            "local Git codebase (read-only, max 400 lines / 48 KiB; optional ref reads "
+            "from any branch, tag, or commit SHA without switching HEAD; rejects binaries, "
+            "symlinks, submodules, and blocked secret paths; notes working-tree files "
+            "modified <2s ago)."
         ),
         annotations=READ_ONLY_ANNOTATIONS,
         structured_output=False,
@@ -106,10 +109,12 @@ def build_mcp_server(
             "codebase(s). Start with list_workspace or git_status to inspect mounted "
             "repositories, current branch, recent local branches, and recent commits; "
             "narrow list_workspace with a subdirectory path rather than deep root walks; "
+            "pass optional ref (branch, tag, or commit SHA) to list_workspace or read_file "
+            "to inspect parked branches or commits read-only without switching local HEAD; "
             "and use search_code, read_file, and git_diff for targeted inspection. "
             "Every tool response begins with a Line-1 stamp "
             "('[apex-eyes · repo: <slug> · branch: <branch>]') identifying the exact "
-            "repository and branch. Secret files are blocked and residual secrets redacted."
+            "repository and branch or ref. Secret files are blocked and residual secrets redacted."
         ),
     )
     register_tools(server, settings, clock=clock)

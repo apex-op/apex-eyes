@@ -444,8 +444,8 @@ async def test_token_isolation_shutdown_and_mcp_streamable_http_stub(tmp_path: P
                 "git_diff",
             ]
             expected_params = {
-                "list_workspace": {"repo", "path", "max_depth"},
-                "read_file": {"path", "repo", "start_line", "end_line"},
+                "list_workspace": {"repo", "path", "max_depth", "ref"},
+                "read_file": {"path", "repo", "start_line", "end_line", "ref"},
                 "search_code": {"query", "repo", "path", "regex", "case_sensitive", "glob"},
                 "git_status": {"repo"},
                 "git_diff": {"repo", "staged", "base", "path", "include_lockfiles"},

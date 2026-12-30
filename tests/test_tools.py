@@ -989,3 +989,313 @@ async def test_streamable_http_tools_call_returns_plain_text_with_stamp(tmp_path
             assert err_payload["result"]["isError"] is True
     finally:
         store.close()
+
+
+@pytest.mark.anyio
+async def test_ref_read_and_list_across_branch_tag_sha_worktree_and_executable(
+    tmp_path: Path,
+) -> None:
+    settings = _make_settings(tmp_path)
+    now = 1_700_000_000.0
+    repo = _init_repo(settings.workspace_root / "alpha", branch="main")
+
+    # Create a parked branch with distinct files, nested dirs, collapsed dir, and 100755 script.
+    _git(repo, "checkout", "-q", "-b", "feat/parked")
+    (repo / "README.md").write_text("# Parked Branch\nOnly on parked\nLine 3\n", encoding="utf-8")
+    (repo / "scripts").mkdir()
+    script_file = repo / "scripts" / "run.sh"
+    script_file.write_text("#!/bin/sh\necho parked-exec\n", encoding="utf-8")
+    script_file.chmod(0o755)
+    (repo / "empty.txt").write_text("", encoding="utf-8")
+    (repo / "node_modules" / "pkg").mkdir(parents=True)
+    (repo / "node_modules" / "pkg" / "index.js").write_text("module.exports = 42;\n")
+    (repo / "a" / "b" / "c" / "d" / "e").mkdir(parents=True)
+    (repo / "a" / "b" / "c" / "d" / "deep.txt").write_text("deep-parked\n")
+    (repo / "a" / "b" / "c" / "d" / "e" / "too_deep.txt").write_text("too-deep\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "parked branch commit")
+    parked_oid = _git(repo, "rev-parse", "HEAD").strip()
+    parked_short = parked_oid[:7]
+    _git(repo, "tag", "v1.0-light")
+    _git(repo, "tag", "-a", "v1.0.0", "-m", "annotated release tag")
+
+    # Switch back to main and make a fresh working-tree edit (<2s mtime).
+    _git(repo, "checkout", "-q", "main")
+    (repo / "README.md").write_text("# Working Tree Edit\n", encoding="utf-8")
+    os.utime(repo / "README.md", (now - 0.2, now - 0.2))
+
+    toolset = ReadOnlyToolset(settings, clock=lambda: now)
+
+    # 1. Read from branch, lightweight tag, annotated tag, short SHA, and full 40-hex SHA.
+    branch_read = await toolset.read_file("README.md", ref="feat/parked", start_line=1, end_line=2)
+    assert branch_read.splitlines()[0] == (
+        f"[apex-eyes · repo: alpha · branch: feat/parked@{parked_short}]"
+    )
+    assert "<2s ago" not in branch_read
+    assert "1: # Parked Branch" in branch_read
+    assert "2: Only on parked" in branch_read
+    assert "3: Line 3" not in branch_read
+
+    light_tag_read = await toolset.read_file("README.md", ref="v1.0-light")
+    assert light_tag_read.splitlines()[0] == (
+        f"[apex-eyes · repo: alpha · branch: v1.0-light@{parked_short}]"
+    )
+    assert "2: Only on parked" in light_tag_read
+
+    ann_tag_read = await toolset.read_file("README.md", ref="v1.0.0")
+    assert ann_tag_read.splitlines()[0] == (
+        f"[apex-eyes · repo: alpha · branch: v1.0.0@{parked_short}]"
+    )
+    assert "2: Only on parked" in ann_tag_read
+
+    for sha_ref in (parked_short, parked_oid, parked_short.upper()):
+        sha_read = await toolset.read_file("README.md", ref=sha_ref)
+        assert sha_read.splitlines()[0] == (
+            f"[apex-eyes · repo: alpha · branch: detached@{parked_short}]"
+        )
+        assert "1: # Parked Branch" in sha_read
+
+    # 2. 100755 executable blob, empty file, past-EOF start_line, and directory/missing errors.
+    exec_read = await toolset.read_file("scripts/run.sh", ref="feat/parked")
+    assert "2: echo parked-exec" in exec_read
+
+    empty_read = await toolset.read_file("empty.txt", ref="feat/parked")
+    assert "(empty file)" in empty_read
+
+    past_eof = await toolset.read_file("README.md", ref="feat/parked", start_line=10)
+    assert "beyond end of file: 3 lines" in past_eof
+
+    with pytest.raises(ToolError, match="Path is a directory"):
+        await toolset.read_file("scripts", ref="feat/parked")
+    with pytest.raises(ToolError, match="Path not found at ref"):
+        await toolset.read_file("does-not-exist.txt", ref="feat/parked")
+
+    # 3. list_workspace with ref: depth defaults (1 root / 2 subpath), clamping, collapsed dirs.
+    root_list = await toolset.list_workspace(ref="feat/parked")
+    root_lines = root_list.splitlines()
+    assert root_lines[0] == f"[apex-eyes · repo: alpha · branch: feat/parked@{parked_short}]"
+    assert "scripts/" in root_lines
+    assert "scripts/run.sh" not in root_list
+    assert "node_modules/ (collapsed)" in root_lines
+    assert "node_modules/pkg/index.js" not in root_list
+    assert "a/" in root_lines
+    assert "a/b/" not in root_list
+
+    sub_list = await toolset.list_workspace(path="a", ref="feat/parked")
+    assert "a/b/" in sub_list
+    assert "a/b/c/" in sub_list
+    assert "a/b/c/d/" not in sub_list
+
+    clamped_list = await toolset.list_workspace(max_depth=10, ref="feat/parked")
+    assert "a/b/c/d/deep.txt" in clamped_list
+    assert "a/b/c/d/e/too_deep.txt" not in clamped_list
+
+    nm_list = await toolset.list_workspace(path="node_modules", ref="feat/parked")
+    assert "node_modules/pkg/index.js" in nm_list
+
+    scripts_list = await toolset.list_workspace(path="scripts", ref=parked_short)
+    assert scripts_list.splitlines()[0] == (
+        f"[apex-eyes · repo: alpha · branch: detached@{parked_short}]"
+    )
+    assert "scripts/run.sh" in scripts_list
+
+    with pytest.raises(ToolError, match="not a directory"):
+        await toolset.list_workspace(path="README.md", ref="feat/parked")
+
+    # Working tree HEAD and uncommitted edits were NEVER mutated.
+    assert _git(repo, "symbolic-ref", "--short", "HEAD").strip() == "main"
+    assert (repo / "README.md").read_text(encoding="utf-8") == "# Working Tree Edit\n"
+
+    # 4. Linked worktree ref inspection (with original host repo removed).
+    host_area = tmp_path / "wt_host"
+    main_host = _init_repo(host_area / "main-host", branch="main")
+    _git(main_host, "checkout", "-q", "-b", "feat/other")
+    (main_host / "parked_wt.txt").write_text("from other branch\n", encoding="utf-8")
+    _git(main_host, "add", "parked_wt.txt")
+    _git(main_host, "commit", "-q", "-m", "other branch")
+    other_short = _git(main_host, "rev-parse", "HEAD").strip()[:7]
+    _git(main_host, "checkout", "-q", "main")
+    wt_dir = host_area / "wt-ref"
+    _git(main_host, "worktree", "add", "-q", "-b", "feat/active-wt", str(wt_dir))
+
+    shutil.copytree(wt_dir, settings.workspace_root / "wt-ref")
+    shutil.copytree(main_host / ".git", settings.workspace_git_root / "wt-ref")
+    shutil.rmtree(host_area)
+
+    wt_read = await toolset.read_file("parked_wt.txt", repo="wt-ref", ref="feat/other")
+    assert wt_read.splitlines()[0] == (
+        f"[apex-eyes · repo: wt-ref · branch: feat/other@{other_short}]"
+    )
+    assert "1: from other branch" in wt_read
+
+    wt_list = await toolset.list_workspace(repo="wt-ref", ref="feat/other")
+    assert "parked_wt.txt" in wt_list
+
+    # 5. Multi-repo error when repo omitted with ref set, and non-git repo error.
+    with pytest.raises(ToolError, match="specify the 'repo' parameter"):
+        await toolset.list_workspace(ref="main")
+    with pytest.raises(ToolError, match="specify the 'repo' parameter"):
+        await toolset.read_file("README.md", ref="main")
+
+    plain = settings.workspace_root / "plain"
+    plain.mkdir()
+    (plain / "doc.txt").write_text("plain\n")
+    with pytest.raises(ToolError, match="not a git repository"):
+        await toolset.list_workspace(repo="plain", ref="main")
+    with pytest.raises(ToolError, match="not a git repository"):
+        await toolset.read_file("doc.txt", repo="plain", ref="main")
+
+
+@pytest.mark.anyio
+async def test_ref_read_file_and_list_workspace_bounds_and_budgets(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    repo = _init_repo(settings.workspace_root / "bounds", branch="main")
+
+    # 400-line file, 48 KiB wide file, and 11 MiB newline-free file committed on a branch.
+    (repo / "long.txt").write_text(
+        "\n".join(f"row-{i}" for i in range(1, 520)) + "\n", encoding="utf-8"
+    )
+    (repo / "wide.txt").write_text(
+        "\n".join("B" * 500 for _ in range(200)) + "\n", encoding="utf-8"
+    )
+    (repo / "huge.min.js").write_bytes(b"Z" * (11 * 1024 * 1024))
+
+    # 535 files for 500-path cap.
+    many_dir = repo / "many"
+    many_dir.mkdir()
+    for i in range(LIST_MAX_PATHS + 35):
+        (many_dir / f"f_{i:04d}.txt").write_text("x\n")
+
+    # 2,520 blocked files for 2,500 visited-entry cap.
+    blocked_dir = repo / "blocked_flood"
+    blocked_dir.mkdir()
+    for i in range(LIST_MAX_VISITED_ENTRIES + 20):
+        (blocked_dir / f".env.item_{i:04d}").write_text("SECRET=1\n")
+
+    # 20 normal files for wall-clock budget test.
+    timed_dir = repo / "timed"
+    timed_dir.mkdir()
+    for i in range(20):
+        (timed_dir / f"item_{i:02d}.txt").write_text("x\n")
+
+    _git(repo, "add", "-f", "-A")
+    _git(repo, "commit", "-q", "-m", "add bounded files")
+
+    toolset = ReadOnlyToolset(settings)
+
+    # read_file ref: 400-line cap, 48 KiB byte cap, and 10 MiB pre-start scan cap.
+    long_out = await toolset.read_file("long.txt", ref="main")
+    assert f"limit of {READ_MAX_LINES} lines" in long_out
+    assert "400: row-400" in long_out
+    assert "401: row-401" not in long_out
+    assert len(long_out.encode("utf-8")) <= READ_MAX_BYTES
+
+    wide_out = await toolset.read_file("wide.txt", ref="main")
+    assert "limit of 48 KiB" in wide_out
+    assert len(wide_out.encode("utf-8")) <= READ_MAX_BYTES
+
+    huge_start1 = await toolset.read_file("huge.min.js", ref="main", start_line=1)
+    assert "limit of 48 KiB" in huge_start1
+    assert len(huge_start1.encode("utf-8")) <= READ_MAX_BYTES
+
+    with pytest.raises(ToolError, match="10 MiB scan limit"):
+        await toolset.read_file("huge.min.js", ref="main", start_line=2)
+
+    # list_workspace ref: 500-path cap returns sorted partial output + footer.
+    capped = await toolset.list_workspace(path="many", ref="main")
+    assert f"limit of {LIST_MAX_PATHS} paths" in capped
+    listed_files = [ln for ln in capped.splitlines() if ln.startswith("many/f_")]
+    assert len(listed_files) == LIST_MAX_PATHS
+    assert listed_files == sorted(listed_files)
+
+    # list_workspace ref: 2,500 visited-entry cap fires without emitting "(empty directory)".
+    visited_out = await toolset.list_workspace(path="blocked_flood", ref="main", max_depth=1)
+    assert f"scan limit of {LIST_MAX_VISITED_ENTRIES} visited entries" in visited_out
+    assert "[omitted " in visited_out
+    assert "(empty directory)" not in visited_out
+    assert ".env.item_" not in visited_out
+
+    # list_workspace ref: 4,000ms monotonic wall-clock budget returns sorted partial output.
+    ticks = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, LIST_WALL_CLOCK_BUDGET_SECONDS + 0.1]
+    tick_idx = 0
+
+    def fake_monotonic() -> float:
+        nonlocal tick_idx
+        val = ticks[min(tick_idx, len(ticks) - 1)]
+        tick_idx += 1
+        return val
+
+    timed_toolset = ReadOnlyToolset(settings, monotonic_clock=fake_monotonic)
+    timed_out = await timed_toolset.list_workspace(path="timed", ref="main", max_depth=1)
+    assert f"exceeded {int(LIST_WALL_CLOCK_BUDGET_SECONDS * 1000)}ms wall-clock budget" in timed_out
+    timed_entries = [ln for ln in timed_out.splitlines()[1:] if not ln.startswith("[")]
+    assert len(timed_entries) > 0
+    assert timed_entries == sorted(timed_entries)
+
+    # Immediate timeout (0 entries emitted) must NOT say "(empty directory)".
+    imm_ticks = [10.0, 10.0 + LIST_WALL_CLOCK_BUDGET_SECONDS + 1.0]
+    imm_idx = 0
+
+    def immediate_clock() -> float:
+        nonlocal imm_idx
+        val = imm_ticks[min(imm_idx, len(imm_ticks) - 1)]
+        imm_idx += 1
+        return val
+
+    imm_toolset = ReadOnlyToolset(settings, monotonic_clock=immediate_clock)
+    imm_out = await imm_toolset.list_workspace(path="timed", ref="main", max_depth=1)
+    assert f"exceeded {int(LIST_WALL_CLOCK_BUDGET_SECONDS * 1000)}ms wall-clock budget" in imm_out
+    assert "(empty directory)" not in imm_out
+
+
+@pytest.mark.anyio
+async def test_ref_list_workspace_truncated_ls_tree_drops_partial_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import apex_eyes.tools as tools_mod
+    from apex_eyes.workspace import GitCommandResult, GitContext, run_git_readonly
+
+    settings = _make_settings(tmp_path)
+    _init_repo(settings.workspace_root / "trunc", branch="main")
+    real_runner = run_git_readonly
+    oid_a = "1" * 40
+    oid_b = "2" * 40
+    oid_c = "3" * 40
+
+    async def _truncated_ls_tree(
+        s: Settings,
+        ctx: GitContext,
+        args: list[str],
+        *,
+        timeout_seconds: float = 5.0,
+        max_stdout_bytes: int = 262_144,
+        semaphore: asyncio.Semaphore | None = None,
+    ) -> GitCommandResult:
+        if args and args[0] == "ls-tree" and "--" not in args:
+            return GitCommandResult(
+                returncode=-9,
+                stdout=(
+                    f"100644 blob {oid_a}\tsafe.txt\x00"
+                    f"100644 blob {oid_b}\t.env.prod\x00"
+                    f"100644 blob {oid_c}\tpartial_cut_off_secret"
+                ),
+                stderr="",
+                truncated=True,
+            )
+        return await real_runner(
+            s,
+            ctx,
+            args,
+            timeout_seconds=timeout_seconds,
+            max_stdout_bytes=max_stdout_bytes,
+            semaphore=semaphore,
+        )
+
+    monkeypatch.setattr(tools_mod, "run_git_readonly", _truncated_ls_tree)
+    toolset = ReadOnlyToolset(settings)
+    out = await toolset.list_workspace(repo="trunc", ref="main")
+    assert "safe.txt" in out
+    assert ".env.prod" not in out
+    assert "partial_cut_off_secret" not in out
+    assert "[omitted 1 blocked sensitive path(s)]" in out
+    assert "[truncated: git tree listing exceeded output limit" in out
