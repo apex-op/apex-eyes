@@ -6,7 +6,10 @@ import asyncio
 import json
 import os
 import shutil
+import stat
 import subprocess
+import sys
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -22,7 +25,12 @@ from apex_eyes.config import Settings
 from apex_eyes.storage import OAuthStore
 from apex_eyes.tools import (
     DIFF_MAX_BYTES,
+    GIT_STATUS_MAX_LOCAL_BRANCHES,
+    LIST_COLLAPSED_DIRS,
+    LIST_HARD_MAX_DEPTH,
     LIST_MAX_PATHS,
+    LIST_MAX_VISITED_ENTRIES,
+    LIST_WALL_CLOCK_BUDGET_SECONDS,
     READ_MAX_BYTES,
     READ_MAX_LINES,
     SEARCH_MAX_BYTES,
@@ -137,26 +145,43 @@ async def test_list_workspace_depth_collapse_cap_and_multi_repo(tmp_path: Path) 
     repo = _init_repo(settings.workspace_root / "alpha", branch="main")
     (repo / "node_modules" / "pkg").mkdir(parents=True)
     (repo / "node_modules" / "pkg" / "index.js").write_text("module.exports = 1;\n")
-    (repo / "a" / "b" / "c" / "d").mkdir(parents=True)
+    (repo / "a" / "b" / "c" / "d" / "e").mkdir(parents=True)
     (repo / "a" / "b" / "c" / "d" / "deep.txt").write_text("deep\n")
+    (repo / "a" / "b" / "c" / "d" / "e" / "too_deep.txt").write_text("too deep\n")
 
     toolset = ReadOnlyToolset(settings)
 
-    # Single repo auto-selected, default max_depth=3, node_modules collapsed.
-    out = await toolset.list_workspace()
-    lines = out.splitlines()
-    assert lines[0] == "[apex-eyes · repo: alpha · branch: main]"
-    assert "README.md" in out
-    assert "src/app.py" in out
-    assert "node_modules/ (collapsed)" in out
-    assert "node_modules/pkg/index.js" not in out
-    assert "a/b/c/d/deep.txt" not in out
+    # Single repo auto-selected, root ("", ".") defaults to max_depth=1, node_modules collapsed.
+    for root_path in ("", "."):
+        out = await toolset.list_workspace(path=root_path)
+        lines = out.splitlines()
+        assert lines[0] == "[apex-eyes · repo: alpha · branch: main]"
+        assert "README.md" in lines
+        assert "src/" in lines
+        assert "src/app.py" not in out
+        assert "node_modules/ (collapsed)" in lines
+        assert "node_modules/pkg/index.js" not in out
+        assert "a/" in lines
+        assert "a/b/" not in out
 
-    # Explicit max_depth=5 reveals deeper file.
+    # Non-empty subpath defaults to max_depth=2.
+    sub_out = await toolset.list_workspace(path="a")
+    assert "a/b/" in sub_out
+    assert "a/b/c/" in sub_out
+    assert "a/b/c/d/" not in sub_out
+
+    # Explicit max_depth=5 reveals depth-5 file, while depth-6 stays hidden.
     deep_out = await toolset.list_workspace(max_depth=5)
     assert "a/b/c/d/deep.txt" in deep_out
+    assert "a/b/c/d/e/too_deep.txt" not in deep_out
 
-    # Explicitly targeting collapsed dir lists its children.
+    # Explicit max_depth > 5 clamps to LIST_HARD_MAX_DEPTH (5).
+    assert LIST_HARD_MAX_DEPTH == 5
+    clamped_out = await toolset.list_workspace(max_depth=10)
+    assert "a/b/c/d/deep.txt" in clamped_out
+    assert "a/b/c/d/e/too_deep.txt" not in clamped_out
+
+    # Explicitly targeting collapsed dir lists its children (with subpath default depth=2).
     nm_out = await toolset.list_workspace(path="node_modules")
     assert "node_modules/pkg/index.js" in nm_out
 
@@ -179,7 +204,7 @@ async def test_list_workspace_depth_collapse_cap_and_multi_repo(tmp_path: Path) 
     beta_read = await toolset.read_file("README.md", repo="beta")
     assert beta_read.splitlines()[0] == "[apex-eyes · repo: beta · branch: dev]"
 
-    # Hard cap of 500 paths.
+    # Hard cap of 500 paths returns sorted partial output + explicit footer.
     many_dir = repo / "many"
     many_dir.mkdir()
     for i in range(LIST_MAX_PATHS + 35):
@@ -188,6 +213,141 @@ async def test_list_workspace_depth_collapse_cap_and_multi_repo(tmp_path: Path) 
     assert f"limit of {LIST_MAX_PATHS} paths" in capped
     listed_files = [ln for ln in capped.splitlines() if ln.startswith("many/f_")]
     assert len(listed_files) == LIST_MAX_PATHS
+    assert listed_files == sorted(listed_files)
+
+
+@pytest.mark.anyio
+async def test_list_workspace_expanded_collapsed_dirs_vs_normal_dirs(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    repo = _init_repo(settings.workspace_root / "web", branch="main")
+
+    expected_new_collapsed = (
+        ".remotion",
+        ".next",
+        ".nuxt",
+        ".svelte-kit",
+        ".turbo",
+        ".vite",
+        ".parcel-cache",
+        ".cache",
+        "dist",
+        "build",
+        "coverage",
+        "venv",
+        "target",
+        ".pnpm-store",
+        "Pods",
+        "DerivedData",
+    )
+    assert ".git" not in LIST_COLLAPSED_DIRS
+    for dirname in expected_new_collapsed:
+        assert dirname in LIST_COLLAPSED_DIRS
+        (repo / dirname / "nested").mkdir(parents=True)
+        (repo / dirname / "nested" / "artifact.js").write_text("built\n")
+
+    for normal_dir in ("src", "out", "tests", "docs"):
+        assert normal_dir not in LIST_COLLAPSED_DIRS
+        (repo / normal_dir).mkdir(exist_ok=True)
+        (repo / normal_dir / "keep.txt").write_text("keep\n")
+
+    toolset = ReadOnlyToolset(settings)
+
+    # Walk at max_depth=3 collapses heavy dirs while traversing normal project dirs.
+    walk = await toolset.list_workspace(max_depth=3)
+    walk_lines = set(walk.splitlines())
+    for dirname in expected_new_collapsed:
+        assert f"{dirname}/ (collapsed)" in walk_lines
+        assert f"{dirname}/nested/artifact.js" not in walk
+    for normal_dir in ("src", "out", "tests", "docs"):
+        assert f"{normal_dir}/" in walk_lines
+        assert f"{normal_dir}/ (collapsed)" not in walk_lines
+        assert f"{normal_dir}/keep.txt" in walk_lines
+
+    # Explicitly targeting a collapsed directory lists its children.
+    for target in (".next", "dist", "target", ".remotion"):
+        targeted = await toolset.list_workspace(path=target)
+        assert f"{target}/nested/" in targeted
+        assert f"{target}/nested/artifact.js" in targeted
+
+
+@pytest.mark.anyio
+async def test_list_workspace_bfs_order_visited_cap_and_wall_clock_budget(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    repo = _init_repo(settings.workspace_root / "large", branch="main")
+
+    # 1. Level-order BFS visits depth-1 siblings before depth-2 entries under path cap.
+    bfs_root = repo / "bfs"
+    (bfs_root / "a_first").mkdir(parents=True)
+    for i in range(LIST_MAX_PATHS + 10):
+        (bfs_root / "a_first" / f"child_{i:04d}.txt").write_text("x\n")
+    (bfs_root / "z_sibling.txt").write_text("top-level sibling\n")
+
+    toolset = ReadOnlyToolset(settings)
+    bfs_out = await toolset.list_workspace(path="bfs", max_depth=2)
+    assert "bfs/z_sibling.txt" in bfs_out
+    assert f"limit of {LIST_MAX_PATHS} paths" in bfs_out
+    body_entries = [ln for ln in bfs_out.splitlines()[1:] if not ln.startswith("[")]
+    assert body_entries == sorted(body_entries)
+    assert len(body_entries) == LIST_MAX_PATHS
+
+    # 2. 2,500 visited-entry cap fires even when emitted paths stay well below 500.
+    blocked_flood = repo / "blocked_flood"
+    blocked_flood.mkdir()
+    (blocked_flood / "visible_a.txt").write_text("ok\n")
+    (blocked_flood / "visible_b.txt").write_text("ok\n")
+    for i in range(LIST_MAX_VISITED_ENTRIES + 25):
+        (blocked_flood / f".env.item_{i:04d}").write_text("SECRET=1\n")
+
+    visited_out = await toolset.list_workspace(path="blocked_flood", max_depth=1)
+    assert f"scan limit of {LIST_MAX_VISITED_ENTRIES} visited entries" in visited_out
+    assert "[omitted " in visited_out
+    assert ".env.item_" not in visited_out
+
+    # Truncated-empty output (all visited entries blocked) must NOT say "(empty directory)".
+    all_blocked = repo / "all_blocked"
+    all_blocked.mkdir()
+    for i in range(LIST_MAX_VISITED_ENTRIES + 10):
+        (all_blocked / f".env.only_{i:04d}").write_text("SECRET=1\n")
+    all_blocked_out = await toolset.list_workspace(path="all_blocked", max_depth=1)
+    assert f"scan limit of {LIST_MAX_VISITED_ENTRIES} visited entries" in all_blocked_out
+    assert "(empty directory)" not in all_blocked_out
+
+    # 3. 4,000ms monotonic wall-clock budget returns sorted partial output + explicit footer.
+    timed_dir = repo / "timed"
+    timed_dir.mkdir()
+    for i in range(20):
+        (timed_dir / f"item_{i:02d}.txt").write_text("x\n")
+
+    ticks = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, LIST_WALL_CLOCK_BUDGET_SECONDS + 0.1]
+    tick_idx = 0
+
+    def fake_monotonic() -> float:
+        nonlocal tick_idx
+        val = ticks[min(tick_idx, len(ticks) - 1)]
+        tick_idx += 1
+        return val
+
+    timed_toolset = ReadOnlyToolset(settings, monotonic_clock=fake_monotonic)
+    timed_out = await timed_toolset.list_workspace(path="timed", max_depth=1)
+    assert f"exceeded {int(LIST_WALL_CLOCK_BUDGET_SECONDS * 1000)}ms wall-clock budget" in timed_out
+    timed_entries = [ln for ln in timed_out.splitlines()[1:] if not ln.startswith("[")]
+    assert len(timed_entries) > 0
+    assert timed_entries == sorted(timed_entries)
+
+    # Immediate timeout (0 entries emitted) must NOT mislabel as "(empty directory)".
+    immediate_ticks = [10.0, 10.0 + LIST_WALL_CLOCK_BUDGET_SECONDS + 1.0]
+    imm_idx = 0
+
+    def immediate_timeout_clock() -> float:
+        nonlocal imm_idx
+        val = immediate_ticks[min(imm_idx, len(immediate_ticks) - 1)]
+        imm_idx += 1
+        return val
+
+    imm_toolset = ReadOnlyToolset(settings, monotonic_clock=immediate_timeout_clock)
+    imm_out = await imm_toolset.list_workspace(path="timed", max_depth=1)
+    assert f"exceeded {int(LIST_WALL_CLOCK_BUDGET_SECONDS * 1000)}ms wall-clock budget" in imm_out
+    assert "(empty directory)" not in imm_out
 
 
 @pytest.mark.anyio
@@ -405,6 +565,7 @@ async def test_git_status_and_git_diff_lockfiles_cap_and_detached_head(tmp_path:
     unborn_status = await toolset.git_status(repo="fresh-git")
     assert unborn_status.splitlines()[0] == "[apex-eyes · repo: fresh-git · branch: main]"
     assert "(no commits yet)" in unborn_status
+    assert "Local branches (most recent, max 8):\n(none)" in unborn_status
 
     # Non-git dir handled cleanly.
     plain = settings.workspace_root / "plain-dir"
@@ -525,6 +686,13 @@ async def test_git_status_truncated_stdout_drops_partial_line_and_succeeds(
                 stderr="",
                 truncated=True,
             )
+        if args and args[0] == "for-each-ref":
+            return GitCommandResult(
+                returncode=-9,
+                stdout="* main abc1234 2026-12-30 initial\n  feat/cut_off_branc",
+                stderr="",
+                truncated=True,
+            )
         return await real_runner(
             s,
             ctx,
@@ -541,6 +709,9 @@ async def test_git_status_truncated_stdout_drops_partial_line_and_succeeds(
     assert "certs/very_sensit" not in mid_out
     assert "[omitted 1 blocked sensitive path(s)]" in mid_out
     assert "[truncated: git status output exceeded output limit]" in mid_out
+    assert "* main abc1234 2026-12-30 initial" in mid_out
+    assert "feat/cut_off_branc" not in mid_out
+    assert "[truncated: git for-each-ref output exceeded output limit]" in mid_out
 
 
 @pytest.mark.anyio
@@ -606,6 +777,130 @@ async def test_branch_secret_redacted_in_line1_stamp_across_tools(tmp_path: Path
     for out in outputs:
         assert secret_tok not in out
         assert out.splitlines()[0] == "[apex-eyes · repo: stamped · branch: feat/REDACTED]"
+
+
+@pytest.mark.anyio
+async def test_git_status_local_branches_order_cap_and_detached_alignment(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    repo = _init_repo(settings.workspace_root / "branches", branch="main")
+
+    def _run_git_dated(iso_date: str, *args: str) -> None:
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test Author",
+            "GIT_AUTHOR_EMAIL": "test@example.local",
+            "GIT_COMMITTER_NAME": "Test Author",
+            "GIT_COMMITTER_EMAIL": "test@example.local",
+            "GIT_AUTHOR_DATE": iso_date,
+            "GIT_COMMITTER_DATE": iso_date,
+        }
+        subprocess.run(["/usr/bin/git", *args], cwd=repo, env=env, check=True)  # noqa: S603
+
+    # Backdate initial main commit so feat/b01..b10 are deterministically newer regardless of clock.
+    _run_git_dated(
+        "2025-01-01T00:00:00Z",
+        "commit",
+        "-q",
+        "--amend",
+        "--no-edit",
+        "--date=2025-01-01T00:00:00Z",
+    )
+
+    def _commit_on_branch(branch_name: str, day: int, msg: str) -> None:
+        iso_date = f"2026-01-{day:02d}T12:00:00Z"
+        _run_git_dated(iso_date, "checkout", "-q", "-B", branch_name, "main")
+        (repo / f"{branch_name.replace('/', '_')}.txt").write_text(f"{msg}\n", encoding="utf-8")
+        _run_git_dated(iso_date, "add", "-A")
+        _run_git_dated(iso_date, "commit", "-q", "-m", msg)
+
+    # Create 10 branches with strictly increasing committer dates (days 1..10).
+    for idx in range(1, 11):
+        _commit_on_branch(f"feat/b{idx:02d}", idx, f"branch commit {idx:02d}")
+    # Check out feat/b09 so the active branch is NOT the first line in committer-date order.
+    _git(repo, "checkout", "-q", "feat/b09")
+
+    toolset = ReadOnlyToolset(settings)
+    status_out = await toolset.git_status(repo="branches")
+    marker = f"Local branches (most recent, max {GIT_STATUS_MAX_LOCAL_BRANCHES}):"
+    assert marker in status_out
+    branch_lines = status_out.split(marker + "\n", 1)[1].splitlines()
+    assert len(branch_lines) == GIT_STATUS_MAX_LOCAL_BRANCHES
+
+    # Most recent branch (feat/b10) appears first with leading two-space alignment;
+    # active branch (feat/b09) starts with '* '; oldest branches (b02, b01) are omitted.
+    assert branch_lines[0].startswith("  feat/b10 ")
+    assert "branch commit 10" in branch_lines[0]
+    assert branch_lines[1].startswith("* feat/b09 ")
+    assert "branch commit 09" in branch_lines[1]
+    assert all("feat/b02" not in ln and "feat/b01" not in ln for ln in branch_lines)
+
+    # Detached HEAD preserves leading two-space alignment on the first branch line too.
+    _git(repo, "checkout", "-q", "--detach", "HEAD")
+    detached_out = await toolset.git_status(repo="branches")
+    detached_lines = detached_out.split(marker + "\n", 1)[1].splitlines()
+    assert len(detached_lines) == GIT_STATUS_MAX_LOCAL_BRANCHES
+    assert all(ln.startswith("  ") for ln in detached_lines)
+    assert detached_lines[0].startswith("  feat/b10 ")
+
+
+@pytest.mark.anyio
+async def test_git_status_and_git_diff_parallelize_git_calls(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws_git = tmp_path / "workspace-git"
+    ws.mkdir()
+    ws_git.mkdir()
+    repo = ws / "slowgit"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+
+    # Fake git binary that sleeps 0.25s per invocation; sequential execution would take
+    # ~1.0s for git_status (4 calls) and ~0.75s for git_diff (3 calls).
+    fake_git = tmp_path / "slow_git.py"
+    fake_git.write_text(
+        f"#!{sys.executable}\n"
+        "import sys, time\n"
+        "time.sleep(0.25)\n"
+        "args = sys.argv[1:]\n"
+        "if 'symbolic-ref' in args:\n"
+        "    sys.stdout.write('main\\n')\n"
+        "elif 'status' in args:\n"
+        "    sys.stdout.write('# branch.head main\\n')\n"
+        "elif 'log' in args:\n"
+        "    sys.stdout.write('abc1234 initial\\n')\n"
+        "elif 'for-each-ref' in args:\n"
+        "    sys.stdout.write('* main abc1234 2026-12-30 initial\\n')\n"
+        "elif 'diff' in args and '--stat' in args:\n"
+        "    sys.stdout.write(' README.md | 1 +\\n 1 file changed, 1 insertion(+)\\n')\n"
+        "elif 'diff' in args:\n"
+        "    sys.stdout.write('diff --git a/README.md b/README.md\\n@@ -1 +1 @@\\n+hi\\n')\n",
+        encoding="utf-8",
+    )
+    fake_git.chmod(stat.S_IRWXU)
+
+    settings = Settings(
+        db_path=tmp_path / "oauth.sqlite3",
+        workspace_root=ws,
+        workspace_git_root=ws_git,
+        git_bin=str(fake_git),
+        max_concurrent_subprocesses=4,
+    )
+    toolset = ReadOnlyToolset(settings)
+
+    t0 = time.monotonic()
+    status_out = await toolset.git_status(repo="slowgit")
+    status_elapsed = time.monotonic() - t0
+    assert status_out.splitlines()[0] == "[apex-eyes · repo: slowgit · branch: main]"
+    assert "* main abc1234 2026-12-30 initial" in status_out
+    assert status_elapsed < 0.65, (
+        f"git_status took {status_elapsed:.2f}s (expected parallel ~0.25s)"
+    )
+
+    t1 = time.monotonic()
+    diff_out = await toolset.git_diff(repo="slowgit")
+    diff_elapsed = time.monotonic() - t1
+    assert diff_out.splitlines()[0] == "[apex-eyes · repo: slowgit · branch: main]"
+    assert "Diff summary:" in diff_out
+    assert diff_elapsed < 0.60, f"git_diff took {diff_elapsed:.2f}s (expected parallel ~0.25s)"
 
 
 @pytest.mark.anyio

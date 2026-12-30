@@ -34,8 +34,12 @@ def register_tools(
         toolset.list_workspace,
         name="list_workspace",
         description=(
-            "List mounted repositories or directory entries inside a repository "
-            "(read-only, skips symlinks and blocked secret paths, max 500 paths)."
+            "[Apex Eyes] List mounted local Git repositories or browse directories inside "
+            "the user's mounted codebase (read-only, level-order BFS; defaults to "
+            "max_depth=1 at root and max_depth=2 on subpaths, clamped to 1..5; collapses "
+            "heavy vendor/build/cache dirs unless explicitly targeted via path; skips "
+            "symlinks and blocked secret paths; bounded by 4,000ms wall-clock, 2,500 "
+            "visited entries, and 500 emitted paths)."
         ),
         annotations=READ_ONLY_ANNOTATIONS,
         structured_output=False,
@@ -44,8 +48,9 @@ def register_tools(
         toolset.read_file,
         name="read_file",
         description=(
-            "Read a line range from a UTF-8 text file inside a mounted repository "
-            "(read-only, max 400 lines / 48 KiB, rejects binaries and blocked secret paths)."
+            "[Apex Eyes] Read a line range from a UTF-8 text file in the user's mounted "
+            "local Git codebase (read-only, max 400 lines / 48 KiB, rejects binaries, "
+            "symlinks, and blocked secret paths, notes files modified <2s ago)."
         ),
         annotations=READ_ONLY_ANNOTATIONS,
         structured_output=False,
@@ -54,8 +59,9 @@ def register_tools(
         toolset.search_code,
         name="search_code",
         description=(
-            "Search repository code using ripgrep with literal fixed-string matching by default "
-            "(read-only, 3s timeout, max 60 matches / 32 KiB, excludes blocked secret paths)."
+            "[Apex Eyes] Search the user's mounted local Git codebase with ripgrep "
+            "(read-only, literal fixed-string matching by default, 3s timeout, max 60 "
+            "matches / 32 KiB, skips symlinks and blocked secret paths)."
         ),
         annotations=READ_ONLY_ANNOTATIONS,
         structured_output=False,
@@ -64,8 +70,9 @@ def register_tools(
         toolset.git_status,
         name="git_status",
         description=(
-            "Inspect lock-free git status (porcelain v2) and the last 5 commits "
-            "for a mounted repository (read-only, filters blocked secret paths)."
+            "[Apex Eyes] Inspect lock-free git status (porcelain v2 working-tree state), "
+            "the 5 most recent commits, and up to 8 most-recently-committed local branches "
+            "in the user's mounted local Git codebase (read-only, filters blocked secret paths)."
         ),
         annotations=READ_ONLY_ANNOTATIONS,
         structured_output=False,
@@ -74,8 +81,9 @@ def register_tools(
         toolset.git_diff,
         name="git_diff",
         description=(
-            "Inspect lock-free git diff with a prepended --stat summary "
-            "(read-only, excludes common lockfiles by default, filters blocked secret paths, "
+            "[Apex Eyes] Inspect lock-free git diff with a prepended --stat summary in the "
+            "user's mounted local Git codebase (read-only, excludes common lockfiles by "
+            "default, supports staged/base/path filtering, filters blocked secret paths, "
             "max 64 KiB)."
         ),
         annotations=READ_ONLY_ANNOTATIONS,
@@ -93,7 +101,16 @@ def build_mcp_server(
     server = MCPServer(
         name="apex-eyes",
         version=__version__,
-        instructions="Strictly read-only repository inspection server.",
+        instructions=(
+            "Apex Eyes provides strictly read-only access to the user's mounted local Git "
+            "codebase(s). Start with list_workspace or git_status to inspect mounted "
+            "repositories, current branch, recent local branches, and recent commits; "
+            "narrow list_workspace with a subdirectory path rather than deep root walks; "
+            "and use search_code, read_file, and git_diff for targeted inspection. "
+            "Every tool response begins with a Line-1 stamp "
+            "('[apex-eyes · repo: <slug> · branch: <branch>]') identifying the exact "
+            "repository and branch. Secret files are blocked and residual secrets redacted."
+        ),
     )
     register_tools(server, settings, clock=clock)
     return server

@@ -412,6 +412,11 @@ async def test_token_isolation_shutdown_and_mcp_streamable_http_stub(tmp_path: P
             assert init_resp.status_code == 200
             init_payload = _parse_mcp_response(init_resp)
             assert init_payload["result"]["serverInfo"]["name"] == "apex-eyes"
+            instructions = init_payload["result"].get("instructions", "")
+            assert "Apex Eyes" in instructions
+            assert "mounted local Git" in instructions
+            assert "list_workspace" in instructions
+            assert "git_status" in instructions
             session_id = init_resp.headers.get("mcp-session-id")
             assert session_id
 
@@ -438,12 +443,27 @@ async def test_token_isolation_shutdown_and_mcp_streamable_http_stub(tmp_path: P
                 "git_status",
                 "git_diff",
             ]
+            expected_params = {
+                "list_workspace": {"repo", "path", "max_depth"},
+                "read_file": {"path", "repo", "start_line", "end_line"},
+                "search_code": {"query", "repo", "path", "regex", "case_sensitive", "glob"},
+                "git_status": {"repo"},
+                "git_diff": {"repo", "staged", "base", "path", "include_lockfiles"},
+            }
             for tool in tools:
+                assert tool["description"].startswith("[Apex Eyes] ")
                 annotations = tool["annotations"]
                 assert annotations["readOnlyHint"] is True
                 assert annotations["destructiveHint"] is False
                 assert annotations["idempotentHint"] is True
                 assert annotations["openWorldHint"] is False
+                props = tool["inputSchema"]["properties"]
+                assert set(props.keys()) == expected_params[tool["name"]]
+                for param_name, schema in props.items():
+                    desc = schema.get("description")
+                    assert isinstance(desc, str) and desc.strip(), (
+                        f"Missing description for {tool['name']}.{param_name}"
+                    )
 
             # Access and refresh tokens strictly rejected on POST /shutdown (403).
             for wrong_token in (access_token, refresh_token):

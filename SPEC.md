@@ -116,11 +116,11 @@ Give browser-based LLM threads (`gemini.google.com` primary, with procedural dro
   - Stdlib `sqlite3` (WAL mode, explicit schema versioning).
   - Stdlib `hashlib` (`scrypt` for `client_secret`s, `sha256` for high-entropy tokens/codes), `hmac.compare_digest`, and `secrets`.
 - **Tool caps & execution guards:**
-  - `list_workspace`: default `max_depth=3`, hard cap `500` paths.
+  - `list_workspace`: level-order BFS using `os.scandir(dir_fd)` (never following symlinks or exposing special files); defaults to `max_depth=1` at root (`""`/`"."`) and `max_depth=2` on non-empty subpaths, with explicit `max_depth` clamped to `1..5`; collapses heavy vendor/build/cache directories (`node_modules`, `.venv`, `__pycache__`, `.mypy_cache`, `.pytest_cache`, `.ruff_cache`, `.remotion`, `.next`, `.nuxt`, `.svelte-kit`, `.turbo`, `.vite`, `.parcel-cache`, `.cache`, `dist`, `build`, `coverage`, `venv`, `target`, `.pnpm-store`, `Pods`, `DerivedData`) during traversal unless explicitly targeted via `path` while keeping `.git` strictly blocked; bounded by a `4,000ms` monotonic wall-clock budget, `2,500` visited entries, and `500` emitted paths returning sorted partial output with explicit truncation footers.
   - `read_file`: hard cap `400` lines / `48 KiB`, first `8 KiB` NUL-byte binary check, `<2s` `mtime` drift notice.
   - `search_code`: invokes `/usr/bin/rg --no-config` with `shell=False`, `3s` timeout, `--max-filesize=1M`, `--max-columns=240`, hard cap `60` matches / `32 KiB`, literal fixed-string (`-F`) search by default.
-  - `git_status`: porcelain v2 status plus last 5 commits (lock-free, hooks/fsmonitor/protocols disabled).
-  - `git_diff`: `--stat` summary prepended, common lockfiles excluded by default, hard cap `64 KiB`.
+  - `git_status`: porcelain v2 status, last 5 commits, and up to 8 most-recently-committed local branches via lock-free `git for-each-ref` (hooks/fsmonitor/protocols disabled; independent git subprocess calls parallelized via `asyncio.gather`).
+  - `git_diff`: `--stat` summary prepended, common lockfiles excluded by default, hard cap `64 KiB` (independent git subprocess calls parallelized via `asyncio.gather`).
 - **OAuth ergonomics:**
   - Access token TTL: `1h`.
   - Refresh token TTL: `60d`, non-rotating by default with optional per-client rotation override.

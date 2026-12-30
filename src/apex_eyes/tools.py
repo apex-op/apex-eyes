@@ -7,12 +7,14 @@ import contextlib
 import errno
 import os
 import re
-import stat
 import time
+from collections import deque
 from collections.abc import Callable
 from pathlib import PurePosixPath
+from typing import Annotated
 
 from mcp.server.mcpserver.exceptions import ToolError
+from pydantic import Field
 
 from apex_eyes.config import Settings
 from apex_eyes.security import (
@@ -46,12 +48,39 @@ from apex_eyes.workspace import (
 )
 
 # Hard caps grounded in SPEC.md §5 (bounded response size, memory, and subprocess runtime).
-LIST_DEFAULT_MAX_DEPTH = 3
-LIST_HARD_MAX_DEPTH = 32  # Prevent stack/FD exhaustion on deeply nested directory trees
+LIST_ROOT_DEFAULT_MAX_DEPTH = 1
+LIST_SUBPATH_DEFAULT_MAX_DEPTH = 2
+LIST_HARD_MAX_DEPTH = 5  # Bound traversal depth to avoid wide/deep repo timeouts
 LIST_MAX_PATHS = 500
+LIST_MAX_VISITED_ENTRIES = 2_500
+LIST_WALL_CLOCK_BUDGET_SECONDS = 4.0
 LIST_COLLAPSED_DIRS: frozenset[str] = frozenset(
-    {"node_modules", ".venv", "__pycache__", ".mypy_cache", ".pytest_cache", ".ruff_cache"}
+    {
+        "node_modules",
+        ".venv",
+        "__pycache__",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".remotion",
+        ".next",
+        ".nuxt",
+        ".svelte-kit",
+        ".turbo",
+        ".vite",
+        ".parcel-cache",
+        ".cache",
+        "dist",
+        "build",
+        "coverage",
+        "venv",
+        "target",
+        ".pnpm-store",
+        "Pods",
+        "DerivedData",
+    }
 )
+GIT_STATUS_MAX_LOCAL_BRANCHES = 8
 
 READ_MAX_LINES = 400
 READ_MAX_BYTES = 49_152  # 48 KiB hard output cap
@@ -97,6 +126,9 @@ _LOCKFILE_GIT_EXCLUDES: tuple[str, ...] = tuple(
 
 # Safe git revision/range pattern (blocks leading '-', ':', whitespace, and shell metacharacters).
 _SAFE_GIT_REF_RE = re.compile(r"^[A-Za-z0-9._/~^-]+$")
+_GIT_FOR_EACH_REF_FORMAT = (
+    "--format=%(HEAD) %(refname:short) %(objectname:short) %(committerdate:short) %(subject)"
+)
 _DIFF_STAT_SUMMARY_RE = re.compile(r"^\s*\d+\s+files?\s+changed\b")
 _DIFF_BRACE_RENAME_RE = re.compile(r"^(.*)\{(.*)\s+=>\s+(.*)\}(.*)$")
 
@@ -349,6 +381,29 @@ def _filter_diff_sections(diff_text: str, *, include_lockfiles: bool) -> tuple[s
     return "\n".join(kept_sections).strip(), hidden_blocked
 
 
+def _complete_lines_if_truncated(stdout: str, truncated: bool) -> str:
+    """Drop an incomplete trailing line when subprocess stdout was truncated mid-line."""
+    if truncated and not stdout.endswith("\n"):
+        return stdout.rsplit("\n", 1)[0] if "\n" in stdout else ""
+    return stdout
+
+
+def _raise_if_base_exception(results: tuple[object, ...]) -> None:
+    """Re-raise non-Exception BaseExceptions (e.g. CancelledError) before handling errors."""
+    for item in results:
+        if isinstance(item, BaseException) and not isinstance(item, Exception):
+            raise item
+
+
+def _unwrap_git_result[T](result: T | BaseException) -> T:
+    """Convert WorkspaceError to ToolError and re-raise any other exception cleanly."""
+    if isinstance(result, WorkspaceError):
+        raise ToolError(str(result)) from result
+    if isinstance(result, BaseException):
+        raise result
+    return result
+
+
 class ReadOnlyToolset:
     """Strictly read-only MCP tool implementations for apex-eyes."""
 
@@ -357,9 +412,13 @@ class ReadOnlyToolset:
         settings: Settings,
         *,
         clock: Callable[[], float] | None = None,
+        monotonic_clock: Callable[[], float] | None = None,
     ) -> None:
         self._settings = settings
         self._clock: Callable[[], float] = time.time if clock is None else clock
+        self._monotonic_clock: Callable[[], float] = (
+            time.monotonic if monotonic_clock is None else monotonic_clock
+        )
         self._subprocess_semaphore = asyncio.Semaphore(settings.max_concurrent_subprocesses)
 
     def _resolve_repo_or_error(self, repo: str | None) -> MountedRepo:
@@ -379,7 +438,7 @@ class ReadOnlyToolset:
         repo: str | None,
         rel: PurePosixPath,
         effective_max_depth: int,
-    ) -> tuple[MountedRepo, list[str], bool, int]:
+    ) -> tuple[MountedRepo, list[str], bool, bool, bool, int]:
         mounted_repo = self._resolve_repo_or_error(repo)
         try:
             root_fd = open_dir_nofollow(mounted_repo.root, rel)
@@ -392,73 +451,142 @@ class ReadOnlyToolset:
         except OSError as exc:
             raise ToolError(f"Unable to open directory {rel}: {exc.strerror}") from exc
 
+        deadline = self._monotonic_clock() + LIST_WALL_CLOCK_BUDGET_SECONDS
         entries: list[str] = []
-        truncated = False
+        truncated_paths = False
+        truncated_visited = False
+        truncated_timeout = False
         hidden_blocked = 0
-        dir_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC
+        visited_entries = 0
 
-        def _walk(dir_fd: int, prefix: PurePosixPath, depth: int) -> None:
-            nonlocal truncated, hidden_blocked
-            try:
-                names = sorted(os.listdir(dir_fd))
-            except OSError:
-                return
-
-            for name in names:
-                if truncated:
-                    return
-                child_rel = PurePosixPath(name) if prefix == PurePosixPath(".") else prefix / name
-                if is_blocked_path(child_rel) is not None:
-                    hidden_blocked += 1
-                    continue
-                try:
-                    st = os.lstat(name, dir_fd=dir_fd)
-                except OSError:
-                    continue
-
-                # Never follow or expose symlinks, FIFOs, sockets, or device nodes.
-                if stat.S_ISLNK(st.st_mode):
-                    continue
-                if stat.S_ISDIR(st.st_mode):
-                    if len(entries) >= LIST_MAX_PATHS:
-                        truncated = True
-                        return
-                    if name in LIST_COLLAPSED_DIRS:
-                        entries.append(f"{child_rel}/ (collapsed)")
-                        continue
-                    entries.append(f"{child_rel}/")
-                    if depth < effective_max_depth and not truncated:
-                        try:
-                            child_fd = os.open(name, dir_flags, dir_fd=dir_fd)
-                        except OSError:
-                            continue
-                        try:
-                            _walk(child_fd, child_rel, depth + 1)
-                        finally:
-                            os.close(child_fd)
-                elif stat.S_ISREG(st.st_mode):
-                    if len(entries) >= LIST_MAX_PATHS:
-                        truncated = True
-                        return
-                    entries.append(str(child_rel))
+        queue: deque[tuple[PurePosixPath, int]] = deque([(rel, 1)])
+        first_fd: int | None = root_fd
 
         try:
-            _walk(root_fd, rel, 1)
-        finally:
-            os.close(root_fd)
+            while queue:
+                if self._monotonic_clock() >= deadline:
+                    truncated_timeout = True
+                    break
 
-        return mounted_repo, entries, truncated, hidden_blocked
+                cur_rel, depth = queue.popleft()
+                if first_fd is not None:
+                    cur_fd = first_fd
+                    first_fd = None
+                else:
+                    try:
+                        cur_fd = open_dir_nofollow(mounted_repo.root, cur_rel)
+                    except (OSError, PathSecurityError):
+                        continue
+
+                child_dirs: list[PurePosixPath] = []
+                stop_walk = False
+                try:
+                    with os.scandir(cur_fd) as it:
+                        for entry in it:
+                            if self._monotonic_clock() >= deadline:
+                                truncated_timeout = True
+                                stop_walk = True
+                                break
+                            if visited_entries >= LIST_MAX_VISITED_ENTRIES:
+                                truncated_visited = True
+                                stop_walk = True
+                                break
+                            visited_entries += 1
+
+                            name = entry.name
+                            child_rel = (
+                                PurePosixPath(name)
+                                if cur_rel == PurePosixPath(".")
+                                else cur_rel / name
+                            )
+                            if is_blocked_path(child_rel) is not None:
+                                hidden_blocked += 1
+                                continue
+
+                            try:
+                                # Never follow or expose symlinks, FIFOs, sockets, or devices.
+                                if entry.is_symlink():
+                                    continue
+                                is_dir = entry.is_dir(follow_symlinks=False)
+                                is_file = False if is_dir else entry.is_file(follow_symlinks=False)
+                            except OSError:
+                                continue
+
+                            if is_dir:
+                                if len(entries) >= LIST_MAX_PATHS:
+                                    truncated_paths = True
+                                    stop_walk = True
+                                    break
+                                if name in LIST_COLLAPSED_DIRS:
+                                    entries.append(f"{child_rel}/ (collapsed)")
+                                    continue
+                                entries.append(f"{child_rel}/")
+                                if depth < effective_max_depth:
+                                    child_dirs.append(child_rel)
+                            elif is_file:
+                                if len(entries) >= LIST_MAX_PATHS:
+                                    truncated_paths = True
+                                    stop_walk = True
+                                    break
+                                entries.append(str(child_rel))
+                except OSError:
+                    continue
+                finally:
+                    os.close(cur_fd)
+
+                if stop_walk:
+                    break
+                if child_dirs:
+                    child_dirs.sort()
+                    for child_dir in child_dirs:
+                        queue.append((child_dir, depth + 1))
+        finally:
+            if first_fd is not None:
+                os.close(first_fd)
+
+        entries.sort()
+        return (
+            mounted_repo,
+            entries,
+            truncated_paths,
+            truncated_visited,
+            truncated_timeout,
+            hidden_blocked,
+        )
 
     async def list_workspace(
         self,
-        repo: str | None = None,
-        path: str = "",
-        max_depth: int = LIST_DEFAULT_MAX_DEPTH,
+        repo: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Mounted repository slug (omit when only one repo is mounted, "
+                    "or omit with empty path to list all mounted repos)."
+                )
+            ),
+        ] = None,
+        path: Annotated[
+            str,
+            Field(
+                description=(
+                    "Relative POSIX subdirectory path inside the repository "
+                    "(empty or '.' for repository root)."
+                )
+            ),
+        ] = "",
+        max_depth: Annotated[
+            int | None,
+            Field(
+                description=(
+                    "Maximum directory depth (1..5; defaults to 1 at root and 2 on "
+                    "non-empty subpaths; values above 5 are clamped to 5)."
+                )
+            ),
+        ] = None,
     ) -> str:
         """List mounted repositories or directory entries inside a mounted repository."""
-        if max_depth < 1:
+        if max_depth is not None and max_depth < 1:
             raise ToolError("max_depth must be >= 1.")
-        effective_max_depth = min(max_depth, LIST_HARD_MAX_DEPTH)
 
         # Multi-repo index when repo is omitted, path is empty/root, and >1 repos are mounted.
         if repo is None and path.strip() in {"", "."}:
@@ -486,18 +614,46 @@ class ReadOnlyToolset:
         if rel != PurePosixPath(".") and is_blocked_path(rel) is not None:
             raise ToolError("Access denied: path matches blocked secret/sensitive pattern.")
 
-        mounted_repo, entries, truncated, hidden_blocked = await asyncio.to_thread(
-            self._list_workspace_sync, repo, rel, effective_max_depth
-        )
+        if max_depth is None:
+            effective_max_depth = (
+                LIST_ROOT_DEFAULT_MAX_DEPTH
+                if rel == PurePosixPath(".")
+                else LIST_SUBPATH_DEFAULT_MAX_DEPTH
+            )
+        else:
+            effective_max_depth = min(max_depth, LIST_HARD_MAX_DEPTH)
+
+        (
+            mounted_repo,
+            entries,
+            truncated_paths,
+            truncated_visited,
+            truncated_timeout,
+            hidden_blocked,
+        ) = await asyncio.to_thread(self._list_workspace_sync, repo, rel, effective_max_depth)
 
         branch = await resolve_branch(
             self._settings,
             mounted_repo,
             semaphore=self._subprocess_semaphore,
         )
-        body_lines: list[str] = entries if entries else ["(empty directory)"]
-        if truncated:
+        truncated = truncated_paths or truncated_visited or truncated_timeout
+        body_lines: list[str] = list(entries)
+        if not body_lines and not truncated:
+            body_lines.append("(empty directory)")
+        if truncated_paths:
             body_lines.append(f"[truncated: reached hard limit of {LIST_MAX_PATHS} paths]")
+        if truncated_visited:
+            body_lines.append(
+                f"[truncated: reached scan limit of {LIST_MAX_VISITED_ENTRIES} visited entries; "
+                "narrow 'path' or reduce 'max_depth']"
+            )
+        if truncated_timeout:
+            budget_ms = int(LIST_WALL_CLOCK_BUDGET_SECONDS * 1000)
+            body_lines.append(
+                f"[truncated: exceeded {budget_ms}ms wall-clock budget; "
+                "narrow 'path' or reduce 'max_depth']"
+            )
         if hidden_blocked > 0:
             body_lines.append(f"[omitted {hidden_blocked} blocked sensitive path(s)]")
         return format_stamped_output(mounted_repo.slug, branch, "\n".join(body_lines))
@@ -689,10 +845,26 @@ class ReadOnlyToolset:
 
     async def read_file(
         self,
-        path: str,
-        repo: str | None = None,
-        start_line: int = 1,
-        end_line: int | None = None,
+        path: Annotated[
+            str,
+            Field(description="Relative POSIX path to a UTF-8 text file inside the repository."),
+        ],
+        repo: Annotated[
+            str | None,
+            Field(description="Mounted repository slug (optional when only one repo is mounted)."),
+        ] = None,
+        start_line: Annotated[
+            int,
+            Field(description="1-based first line number to read (default 1)."),
+        ] = 1,
+        end_line: Annotated[
+            int | None,
+            Field(
+                description=(
+                    "1-based inclusive last line number to read (capped at 400 lines / 48 KiB)."
+                )
+            ),
+        ] = None,
     ) -> str:
         """Read a bounded line range from a text file with binary, symlink, and secret guards."""
         if start_line < 1:
@@ -760,12 +932,34 @@ class ReadOnlyToolset:
 
     async def search_code(
         self,
-        query: str,
-        repo: str | None = None,
-        path: str = "",
-        regex: bool = False,
-        case_sensitive: bool = False,
-        glob: str | None = None,
+        query: Annotated[
+            str,
+            Field(description="Search pattern (literal fixed string unless regex=true)."),
+        ],
+        repo: Annotated[
+            str | None,
+            Field(description="Mounted repository slug (optional when only one repo is mounted)."),
+        ] = None,
+        path: Annotated[
+            str,
+            Field(
+                description=(
+                    "Optional relative POSIX file or subdirectory path to restrict the search."
+                )
+            ),
+        ] = "",
+        regex: Annotated[
+            bool,
+            Field(description="Treat query as a regular expression instead of a literal string."),
+        ] = False,
+        case_sensitive: Annotated[
+            bool,
+            Field(description="Match case sensitively (default false: case-insensitive)."),
+        ] = False,
+        glob: Annotated[
+            str | None,
+            Field(description="Optional ripgrep file glob filter (e.g. '*.py', '!*.md')."),
+        ] = None,
     ) -> str:
         """Search code with ripgrep (`--no-config`, literal `-F` default) under strict bounds."""
         if not query:
@@ -1015,31 +1209,65 @@ class ReadOnlyToolset:
             already_truncated=truncated,
         )
 
-    async def git_status(self, repo: str | None = None) -> str:
-        """Return lock-free git porcelain v2 status plus recent commits with secret filtering."""
+    async def git_status(
+        self,
+        repo: Annotated[
+            str | None,
+            Field(description="Mounted repository slug (optional when only one repo is mounted)."),
+        ] = None,
+    ) -> str:
+        """Return lock-free git status, recent commits, and local branches with secret filtering."""
         mounted_repo = await asyncio.to_thread(self._resolve_repo_or_error, repo)
         git_ctx = await asyncio.to_thread(resolve_git_context, self._settings, mounted_repo)
         if git_ctx is None:
             raise ToolError(f"Repository {mounted_repo.slug!r} is not a git repository.")
 
-        try:
-            status_res = await run_git_readonly(
+        status_raw, log_raw, branches_raw, branch_raw = await asyncio.gather(
+            run_git_readonly(
                 self._settings,
                 git_ctx,
                 ["status", "--porcelain=v2", "--branch", "--untracked-files=normal"],
                 timeout_seconds=DEFAULT_GIT_TIMEOUT_SECONDS,
                 semaphore=self._subprocess_semaphore,
-            )
-        except WorkspaceError as exc:
-            raise ToolError(str(exc)) from exc
+            ),
+            run_git_readonly(
+                self._settings,
+                git_ctx,
+                ["log", "-n", "5", "--oneline", "--decorate=short", "--no-show-signature"],
+                timeout_seconds=DEFAULT_GIT_TIMEOUT_SECONDS,
+                semaphore=self._subprocess_semaphore,
+            ),
+            run_git_readonly(
+                self._settings,
+                git_ctx,
+                [
+                    "for-each-ref",
+                    "--sort=-committerdate",
+                    f"--count={GIT_STATUS_MAX_LOCAL_BRANCHES}",
+                    _GIT_FOR_EACH_REF_FORMAT,
+                    "refs/heads",
+                ],
+                timeout_seconds=DEFAULT_GIT_TIMEOUT_SECONDS,
+                semaphore=self._subprocess_semaphore,
+            ),
+            resolve_branch(
+                self._settings,
+                mounted_repo,
+                semaphore=self._subprocess_semaphore,
+            ),
+            return_exceptions=True,
+        )
+        _raise_if_base_exception((status_raw, log_raw, branches_raw, branch_raw))
+        status_res = _unwrap_git_result(status_raw)
+        log_res = _unwrap_git_result(log_raw)
+        branches_res = _unwrap_git_result(branches_raw)
+        branch = _unwrap_git_result(branch_raw)
 
         if not status_res.truncated and status_res.returncode != 0:
             err = redact_secrets(status_res.stderr.strip())
             raise ToolError(f"git status failed: {err or f'exit code {status_res.returncode}'}")
 
-        status_stdout = status_res.stdout
-        if status_res.truncated and not status_stdout.endswith("\n"):
-            status_stdout = status_stdout.rsplit("\n", 1)[0] if "\n" in status_stdout else ""
+        status_stdout = _complete_lines_if_truncated(status_res.stdout, status_res.truncated)
 
         filtered_status: list[str] = []
         hidden_blocked = 0
@@ -1057,21 +1285,8 @@ class ReadOnlyToolset:
                 continue
             filtered_status.append(line)
 
-        try:
-            log_res = await run_git_readonly(
-                self._settings,
-                git_ctx,
-                ["log", "-n", "5", "--oneline", "--decorate=short", "--no-show-signature"],
-                timeout_seconds=DEFAULT_GIT_TIMEOUT_SECONDS,
-                semaphore=self._subprocess_semaphore,
-            )
-        except WorkspaceError as exc:
-            raise ToolError(str(exc)) from exc
-
         if log_res.truncated or log_res.returncode == 0:
-            log_stdout = log_res.stdout
-            if log_res.truncated and not log_stdout.endswith("\n"):
-                log_stdout = log_stdout.rsplit("\n", 1)[0] if "\n" in log_stdout else ""
+            log_stdout = _complete_lines_if_truncated(log_res.stdout, log_res.truncated)
             recent_commits = log_stdout.strip() or "(no commits yet)"
         else:
             lower_err = log_res.stderr.lower()
@@ -1085,11 +1300,17 @@ class ReadOnlyToolset:
                 err = redact_secrets(log_res.stderr.strip())
                 raise ToolError(f"git log failed: {err or f'exit code {log_res.returncode}'}")
 
-        branch = await resolve_branch(
-            self._settings,
-            mounted_repo,
-            semaphore=self._subprocess_semaphore,
-        )
+        if branches_res.truncated or branches_res.returncode == 0:
+            branches_stdout = _complete_lines_if_truncated(
+                branches_res.stdout, branches_res.truncated
+            )
+            local_branches = branches_stdout.rstrip("\r\n")
+        else:
+            err = redact_secrets(branches_res.stderr.strip())
+            raise ToolError(
+                f"git for-each-ref failed: {err or f'exit code {branches_res.returncode}'}"
+            )
+
         sections: list[str] = ["Status:"]
         if filtered_status:
             sections.append("\n".join(filtered_status))
@@ -1104,16 +1325,41 @@ class ReadOnlyToolset:
         sections.append(recent_commits)
         if log_res.truncated:
             sections.append("[truncated: git log output exceeded output limit]")
+        sections.append("")
+        sections.append(f"Local branches (most recent, max {GIT_STATUS_MAX_LOCAL_BRANCHES}):")
+        if local_branches:
+            sections.append(local_branches)
+        elif not branches_res.truncated:
+            sections.append("(none)")
+        if branches_res.truncated:
+            sections.append("[truncated: git for-each-ref output exceeded output limit]")
 
         return format_stamped_output(mounted_repo.slug, branch, "\n".join(sections))
 
     async def git_diff(
         self,
-        repo: str | None = None,
-        staged: bool = False,
-        base: str | None = None,
-        path: str | None = None,
-        include_lockfiles: bool = False,
+        repo: Annotated[
+            str | None,
+            Field(description="Mounted repository slug (optional when only one repo is mounted)."),
+        ] = None,
+        staged: Annotated[
+            bool,
+            Field(description="Inspect staged (--cached) changes instead of unstaged changes."),
+        ] = False,
+        base: Annotated[
+            str | None,
+            Field(description="Optional git revision or range to diff against (e.g. 'HEAD~1')."),
+        ] = None,
+        path: Annotated[
+            str | None,
+            Field(
+                description="Optional literal relative POSIX file or directory path to scope diff."
+            ),
+        ] = None,
+        include_lockfiles: Annotated[
+            bool,
+            Field(description="Include common lockfiles normally excluded by default."),
+        ] = False,
     ) -> str:
         """Return lock-free git diff with prepended --stat, secret filtering, and 64 KiB cap."""
         mounted_repo = await asyncio.to_thread(self._resolve_repo_or_error, repo)
@@ -1161,34 +1407,41 @@ class ReadOnlyToolset:
         if not include_lockfiles:
             pathspecs.extend(_LOCKFILE_GIT_EXCLUDES)
 
-        try:
-            stat_res = await run_git_readonly(
+        stat_raw, diff_raw, branch_raw = await asyncio.gather(
+            run_git_readonly(
                 self._settings,
                 git_ctx,
                 [*common_args, "--stat", *pathspecs],
                 timeout_seconds=DEFAULT_GIT_TIMEOUT_SECONDS,
                 max_stdout_bytes=DIFF_MAX_BYTES,
                 semaphore=self._subprocess_semaphore,
-            )
-            diff_res = await run_git_readonly(
+            ),
+            run_git_readonly(
                 self._settings,
                 git_ctx,
                 [*common_args, *pathspecs],
                 timeout_seconds=DEFAULT_GIT_TIMEOUT_SECONDS,
                 max_stdout_bytes=_DIFF_SUBPROCESS_CAP,
                 semaphore=self._subprocess_semaphore,
-            )
-        except WorkspaceError as exc:
-            raise ToolError(str(exc)) from exc
+            ),
+            resolve_branch(
+                self._settings,
+                mounted_repo,
+                semaphore=self._subprocess_semaphore,
+            ),
+            return_exceptions=True,
+        )
+        _raise_if_base_exception((stat_raw, diff_raw, branch_raw))
+        stat_res = _unwrap_git_result(stat_raw)
+        diff_res = _unwrap_git_result(diff_raw)
+        branch = _unwrap_git_result(branch_raw)
 
         for label, res in (("git diff --stat", stat_res), ("git diff", diff_res)):
             if not res.truncated and res.returncode != 0:
                 err = redact_secrets(res.stderr.strip())
                 raise ToolError(f"{label} failed: {err or f'exit code {res.returncode}'}")
 
-        stat_stdout = stat_res.stdout
-        if stat_res.truncated and not stat_stdout.endswith("\n"):
-            stat_stdout = stat_stdout.rsplit("\n", 1)[0] if "\n" in stat_stdout else ""
+        stat_stdout = _complete_lines_if_truncated(stat_res.stdout, stat_res.truncated)
 
         filtered_stat, hidden_stat = _filter_diff_stat(
             stat_stdout, include_lockfiles=include_lockfiles
@@ -1197,12 +1450,6 @@ class ReadOnlyToolset:
             diff_res.stdout, include_lockfiles=include_lockfiles
         )
         hidden_total = max(hidden_stat, hidden_diff)
-
-        branch = await resolve_branch(
-            self._settings,
-            mounted_repo,
-            semaphore=self._subprocess_semaphore,
-        )
 
         parts: list[str] = []
         if filtered_stat:

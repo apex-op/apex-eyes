@@ -21,7 +21,7 @@ from apex_eyes.security import (
     is_blocked_path,
     redact_secrets,
 )
-from apex_eyes.tools import ReadOnlyToolset
+from apex_eyes.tools import LIST_COLLAPSED_DIRS, ReadOnlyToolset
 from apex_eyes.workspace import (
     format_stamped_output,
     list_mounted_repos,
@@ -1052,3 +1052,59 @@ def test_quoted_secret_kv_redaction_and_branch_stamp_redaction() -> None:
     line1_kv = stamped_kv.splitlines()[0]
     assert "VerySecretApiKeyValue98765" not in line1_kv
     assert line1_kv == "[apex-eyes · repo: demo · branch: fix/api_key=REDACTED]"
+
+
+@pytest.mark.anyio
+async def test_bfs_list_workspace_blocks_git_and_skips_nested_symlinks_and_fifos(
+    tmp_path: Path,
+) -> None:
+    assert ".git" not in LIST_COLLAPSED_DIRS
+    settings, repo = _make_repo(tmp_path)
+    outside = tmp_path / "outside_bfs"
+    outside.mkdir()
+    (outside / "secret_outside.txt").write_text("SHOULD_NOT_APPEAR\n", encoding="utf-8")
+
+    nested = repo / "nested"
+    nested.mkdir()
+    (nested / "safe.txt").write_text("ok\n", encoding="utf-8")
+    os.symlink(outside, nested / "sym_dir")
+    os.symlink(outside / "secret_outside.txt", nested / "sym_file.txt")
+    os.mkfifo(nested / "nested.fifo")
+
+    toolset = ReadOnlyToolset(settings)
+
+    # .git stays strictly blocked (never listed or collapsed) and direct path='.git' is denied.
+    root_walk = await asyncio.wait_for(toolset.list_workspace(max_depth=3), timeout=2.0)
+    assert ".git" not in root_walk
+    assert "nested/safe.txt" in root_walk
+    assert "sym_dir" not in root_walk
+    assert "sym_file.txt" not in root_walk
+    assert "nested.fifo" not in root_walk
+    assert "secret_outside.txt" not in root_walk
+
+    with pytest.raises(ToolError, match="Access denied"):
+        await toolset.list_workspace(path=".git")
+
+
+@pytest.mark.anyio
+async def test_git_status_redacts_secrets_in_local_branch_names_and_subjects(
+    tmp_path: Path,
+) -> None:
+    settings, repo = _make_repo(tmp_path)
+    sec = _fake_secrets()
+
+    branch_tok = sec["ghp"]
+    subject_tok = sec["openai"]
+    _git(repo, "checkout", "-q", "-b", f"feat/{branch_tok}")
+    (repo / "feature.txt").write_text("safe change\n", encoding="utf-8")
+    _git(repo, "add", "feature.txt")
+    _git(repo, "commit", "-q", "-m", f"wire client with {subject_tok}")
+    _git(repo, "checkout", "-q", "main")
+
+    toolset = ReadOnlyToolset(settings)
+    status_out = await toolset.git_status()
+    assert "Local branches (most recent, max 8):" in status_out
+    assert branch_tok not in status_out
+    assert subject_tok not in status_out
+    branch_section = status_out.split("Local branches (most recent, max 8):\n", 1)[1]
+    assert "[REDACTED]" in branch_section
