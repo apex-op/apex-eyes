@@ -1,7 +1,7 @@
 # SESSION — apex-eyes
 
 ## Status
-Last completed UNIT-15 (Refreshed paste-safe docs/PROJECT_CARD.md for post-v1.0.0 tool ergonomics, bounded BFS workspace listing, and read-only ref inspection; verified via bash scripts/check.sh and synced aa/ state).
+Last completed UNIT-16 (Tightened docs/PROJECT_CARD.md for lean readability and portfolio impact, highlighting the one-way browser kill-switch widget, layered OS/Tailscale/OAuth security model, and two-sided agent skills; verified via bash scripts/check.sh and aa-factory check --local).
 
 ## Next
 Queue complete
