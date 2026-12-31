@@ -3,7 +3,7 @@
 > A provider-agnostic, ephemeral, OS-jailed, strictly read-only MCP server over Tailscale Funnel with multi-client OAuth 2.1 and a global one-way browser kill switch that lets any standard browser LLM safely inspect live local repositories alongside active coding agents.
 
 - **Last updated:** 2026-12-31
-- **Status / Version:** Active personal release (v1.0.0)
+- **Status / Version:** Active personal release (v1.1.0)
 - **License:** MIT
 - **Platforms / Runtime:** Headless Linux (Debian 13, Python 3.13+, `systemd`, `ripgrep`, `git`, Tailscale Funnel) + Brave/Chrome (unpacked Manifest V3 toolbar widget)
 
@@ -20,7 +20,7 @@ Browser-based AI chats (`gemini.google.com`, `claude.ai`, `chatgpt.com`) cannot 
 - **Stack & footprint:** Python 3.13+ (`hatchling`) with just 4 runtime dependencies (`mcp`, `starlette`, `uvicorn`, `python-multipart`), a zero-dependency vanilla-JS Manifest V3 extension (`browser-badge/`), and hardened `systemd` units (`deploy/systemd/`).
 - **Defense-in-depth architecture:** Unprivileged jailed daemon bound strictly to `127.0.0.1:8788`, paired with a privileged admin CLI (`src/apex_eyes/cli.py`) that bind-mounts chosen repos read-only (`MS_RDONLY`) per session and couples Tailscale Funnel via `BindsTo=` with a 2-hour auto-stop (`RuntimeMaxSec`).
 - **Verification gates:** Single offline check gate (`scripts/check.sh`) running `ruff check`, `ruff format --check`, strict `mypy`, an 8-module `pytest` suite (adversarial security, concurrency, OAuth 2.1, SQLite/crypto, MCP tools, HTTP/SSE lifecycle, CLI/deploy, and MV3 widget), and a tracked-repo sensitive-data leak scan.
-- **Delivery:** Shipped `v1.0.0` (lockstep manifests + `CHANGELOG.md`) verified end-to-end across daemon, Tailscale Funnel, browser OAuth pairing, and the Brave toolbar widget, with post-release tool ergonomics, cross-branch `ref` inspection, and widget UX polish on `main`.
+- **Delivery:** Shipped `v1.1.0` (lockstep manifests + `CHANGELOG.md`), building on end-to-end verified `v1.0.0` with cross-branch `ref` inspection, bounded BFS listing, Brave popup UX polish, MIT public-release packaging, and a full-repo security hardening audit.
 
 ---
 

@@ -2,7 +2,7 @@
 
 All notable changes to `apex-eyes` are documented in this file.
 
-## [Unreleased]
+## [v1.1.0] — 2026-12-31
 
 ### Added
 - **Cross-branch read-only `ref` inspection:** Optional `ref` parameter (branch, tag, or commit SHA) on `list_workspace` and `read_file` to inspect parked branches without switching local `HEAD`—enforcing canonical 40-hex commit OID resolution via `git rev-parse`, `git ls-tree -z` mode checks (allowing regular files `100644`/`100755` and trees `040000` while rejecting/skipping symlinks `120000` and submodules `160000`), uniform secret-path blocking before git execution, and bounded `git cat-file blob` streaming.
@@ -11,6 +11,11 @@ All notable changes to `apex-eyes` are documented in this file.
 ### Changed
 - **Workspace listing & tool ergonomics:** Hardened `list_workspace` with bounded level-order BFS over `os.scandir(dir_fd)` (root depth `1` / subpath depth `2` / clamped `1..5`, 22 collapsed vendor/build/cache directories, `4,000 ms` / `2,500` visited / `500` emitted hard caps), upgraded `[Apex Eyes]` MCP tool descriptions and JSON Schemas, added up to 8 most-recently-committed local branches to `git_status`, and parallelized independent git subprocess calls via `asyncio.gather`.
 - **Brave MV3 popup UX polish (`browser-badge/`):** Unified 348px card layout, aligned header inset, collapsed empty status area with calm `"No active session."` copy, and an inline **Grant Host Permission** CTA with gesture-safe permission requests and orphaned host-permission cleanup.
+
+### Security & Hardening
+- **Git confinement, PEM redaction, & OAuth atomicity (`UNIT-20`):** Unconditionally pinned `GIT_DIR`, `GIT_WORK_TREE`, `core.bare=false`, `status.submoduleSummary=false`, `diff.submodule=short`, and effective `safe.directory` entries with `--ignore-submodules=all` on `git_status`/`git_diff`; replaced multi-pass PEM regexes with a single-pass `O(N)` block redactor; consolidated refresh-token validation, optional rotation, and access-token issuance into a single `BEGIN IMMEDIATE` SQLite transaction; capped `git_diff(base=...)` ref length (`256`); and rejected bare `#` and `0x7F` in `redirect_uri` validation.
+- **Root CLI worktree TOCTOU, teardown, & installer safety (`UNIT-21`):** Replaced path-based host gitdir checks with `dir_fd` + `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` traversal anchored at the dev root; updated `apex-eyes off` to fail closed across all four teardown steps; guarded `deploy/install.sh` swaps with a post-swap Python import smoke check and automatic rollback before removing backups; and switched `apex-eyes-funnel.service` from `Type=simple` to `Type=exec`.
+- **Widget error honesty, permission reconciliation, A11y, & leak scan (`UNIT-22`):** Mapped `5s` timeouts (`TIMEOUT_ERROR`), runtime/storage/permission/handler failures (`INTERNAL_ERROR`), and empty responses to honest `Timed out` / `Error` states while keeping `NETWORK_ERROR` and HTTP `502`/`504` as `OFF`; added reactive orphan host-permission reconciliation (`chrome.permissions.onAdded` and popup refresh) with partial-revocation reporting; kept `#status-message` mounted in the accessibility tree with focus restoration on Grant Host hide / Clear; and broadened `scripts/check.sh`'s sensitive-data leak scan to cover hyphenated `sk-*` keys, `PGP PRIVATE KEY BLOCK` headers, and Tailscale IPv6 ULA literals.
 
 ## [v1.0.0] — 2026-12-28
 
