@@ -404,14 +404,11 @@ def is_binary_sample(sample: bytes) -> bool:
 # --- Uniform output secret redaction ---
 # Assemble PEM/PGP & token regexes cleanly so source never has literal secret headers.
 _PEM_LABEL_RE = r"[A-Z0-9 ]{0,64}PRIVATE KEY(?: BLOCK)?"
-_PEM_BEGIN = "-----" + "BEGIN " + _PEM_LABEL_RE + "-----"
-_PEM_END = "-----" + "END " + _PEM_LABEL_RE + "-----"
 _PEM_OVERLAP_BYTES = 128  # Exceeds max marker length (97 bytes) for boundary-spanning detection.
 
-_PEM_END_RE = re.compile(_PEM_END)
-_PEM_COMPLETE_RE = re.compile(_PEM_BEGIN + r"[\s\S]*?" + _PEM_END)
-_PEM_ORPHAN_END_RE = re.compile(r"\A[\s\S]*" + _PEM_END)
-_PEM_TRUNCATED_RE = re.compile(_PEM_BEGIN + r"[\s\S]*\Z")
+_PEM_MARKER_RE = re.compile(
+    "-----" + r"(?:(?P<begin>BEGIN)|(?P<end>END)) " + _PEM_LABEL_RE + "-----"
+)
 _PEM_MARKER_BYTES_RE = re.compile(
     b"-----" + b"(?:(?P<begin>BEGIN)|(?P<end>END)) " + _PEM_LABEL_RE.encode("ascii") + b"-----"
 )
@@ -538,19 +535,43 @@ def _replace_secret_kv(match: re.Match[str]) -> str:
     return f"{prefix}{quote}[REDACTED]{quote}"
 
 
+def _redact_pem_blocks(text: str, *, in_pem_block: bool = False) -> str:
+    """Redact PEM/PGP private-key blocks in one O(N) pass (complete, orphan-END, truncated)."""
+    in_block = in_pem_block
+    out: list[str] = []
+    pos = 0
+    saw_marker = False
+
+    for match in _PEM_MARKER_RE.finditer(text):
+        saw_marker = True
+        if match.group("begin") is not None:
+            if not in_block:
+                if match.start() > pos:
+                    out.append(text[pos : match.start()])
+                in_block = True
+        else:
+            if in_block:
+                out.append("[REDACTED:PEM_PRIVATE_KEY]")
+                in_block = False
+            else:
+                out = ["[REDACTED:PEM_PRIVATE_KEY]"]
+            pos = match.end()
+
+    if not saw_marker:
+        return "[REDACTED:PEM_PRIVATE_KEY]" if in_block else text
+
+    if in_block:
+        out.append("[REDACTED:PEM_PRIVATE_KEY]")
+    elif pos < len(text):
+        out.append(text[pos:])
+    return "".join(out)
+
+
 def redact_secrets(text: str, *, in_pem_block: bool = False) -> str:
     """Uniformly redact PEM/PGP keys, tokens, auth headers, URL passwords, and secret KVs."""
     if not text:
         return text
-    if in_pem_block:
-        end_match = _PEM_END_RE.search(text)
-        if end_match is None:
-            return "[REDACTED:PEM_PRIVATE_KEY]"
-        remainder = text[end_match.end() :]
-        return "[REDACTED:PEM_PRIVATE_KEY]" + redact_secrets(remainder)
-    out = _PEM_COMPLETE_RE.sub("[REDACTED:PEM_PRIVATE_KEY]", text)
-    out = _PEM_ORPHAN_END_RE.sub("[REDACTED:PEM_PRIVATE_KEY]", out)
-    out = _PEM_TRUNCATED_RE.sub("[REDACTED:PEM_PRIVATE_KEY]", out)
+    out = _redact_pem_blocks(text, in_pem_block=in_pem_block)
     out = _HIGH_CONFIDENCE_TOKEN_RE.sub("[REDACTED]", out)
     out = _AUTH_HEADER_RE.sub(_replace_auth_header, out)
     out = _CREDENTIALED_URL_RE.sub(_replace_credentialed_url, out)

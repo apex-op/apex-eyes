@@ -27,7 +27,7 @@ from apex_eyes.crypto import (
     sha256_hex,
     verify_csrf_token,
 )
-from apex_eyes.storage import ClientRecord, OAuthStore, TokenKind
+from apex_eyes.storage import ClientRecord, OAuthStore
 
 logger = logging.getLogger("apex_eyes.oauth")
 
@@ -625,12 +625,14 @@ class OAuthService:
                 status_code=400,
             )
 
-        record = await asyncio.to_thread(self._store.verify_token, refresh_token)
-        if (
-            record is None
-            or record.token_type is not TokenKind.REFRESH
-            or record.client_id != client.client_id
-        ):
+        issued = await asyncio.to_thread(
+            self._store.refresh_grant,
+            refresh_token=refresh_token,
+            client_id=client.client_id,
+            access_ttl_seconds=self._settings.access_token_ttl_seconds,
+            refresh_ttl_seconds=self._settings.refresh_token_ttl_seconds,
+        )
+        if issued is None:
             return _json_response(
                 {
                     "error": "invalid_grant",
@@ -639,37 +641,12 @@ class OAuthService:
                 status_code=400,
             )
 
-        if client.rotate_refresh_tokens:
-            rotated = await asyncio.to_thread(
-                self._store.rotate_refresh_token,
-                record.token_hash,
-                client_id=client.client_id,
-                refresh_ttl_seconds=self._settings.refresh_token_ttl_seconds,
-            )
-            if rotated is None:
-                return _json_response(
-                    {
-                        "error": "invalid_grant",
-                        "error_description": "Refresh token is invalid, expired, or revoked",
-                    },
-                    status_code=400,
-                )
-            returned_refresh_token = rotated[0]
-        else:
-            returned_refresh_token = refresh_token
-
-        access_token, _ = await asyncio.to_thread(
-            self._store.issue_token,
-            token_type=TokenKind.ACCESS,
-            client_id=client.client_id,
-            ttl_seconds=self._settings.access_token_ttl_seconds,
-        )
         return _json_response(
             {
-                "access_token": access_token,
+                "access_token": issued.access_token,
                 "token_type": "Bearer",
                 "expires_in": self._settings.access_token_ttl_seconds,
-                "refresh_token": returned_refresh_token,
+                "refresh_token": issued.refresh_token,
             },
             status_code=200,
         )

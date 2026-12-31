@@ -106,14 +106,14 @@ INSERT OR IGNORE INTO pairing_throttle (id, failed_attempts, locked_until) VALUE
 
 
 def _validate_redirect_uri(uri: str) -> str:
-    if not uri or any(ch.isspace() or ord(ch) < 0x20 for ch in uri):
+    if not uri or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in uri):
         raise ValueError(f"redirect_uri contains invalid characters: {uri!r}")
     parsed = urlsplit(uri)
     if parsed.scheme not in {"http", "https"}:
         raise ValueError(f"redirect_uri must use http or https: {uri!r}")
     if not parsed.netloc or not parsed.hostname:
         raise ValueError(f"redirect_uri must include a host: {uri!r}")
-    if parsed.fragment:
+    if "#" in uri or parsed.fragment:
         raise ValueError(f"redirect_uri must not contain a fragment: {uri!r}")
     return uri
 
@@ -158,7 +158,7 @@ class TokenRecord:
 
 @dataclass(frozen=True, slots=True)
 class IssuedTokenPair:
-    """Plaintext access and refresh tokens minted during an authorization code exchange."""
+    """Plaintext access and refresh tokens minted during an auth code or refresh token grant."""
 
     access_token: str
     refresh_token: str
@@ -977,24 +977,30 @@ class OAuthStore:
             )
             return int(cur.rowcount)
 
-    def rotate_refresh_token(
+    def refresh_grant(
         self,
-        old_token_hash: str,
         *,
+        refresh_token: str,
         client_id: str,
+        access_ttl_seconds: int,
         refresh_ttl_seconds: int,
-    ) -> tuple[str, TokenRecord] | None:
-        """Atomically revoke an active refresh token and mint a replacement."""
+        rotate: bool | None = None,
+    ) -> IssuedTokenPair | None:
+        """Atomically verify refresh token, optionally rotate it, and mint a new access token."""
+        if not refresh_token or not client_id:
+            return None
+        token_hash = sha256_hex(refresh_token)
         now = self._clock()
         did_prune = False
-        rotated: tuple[str, TokenRecord] | None = None
+        issued: IssuedTokenPair | None = None
         with self._transaction() as conn:
             if self._should_periodic_prune(now):
                 self._prune_expired_in_tx(conn, now=now)
                 did_prune = True
             row = conn.execute(
                 """
-                SELECT t.expires_at
+                SELECT t.token_hash, t.label, t.created_at, t.expires_at,
+                       c.rotate_refresh_tokens
                 FROM tokens t
                 JOIN clients c ON c.client_id = t.client_id
                 WHERE t.token_hash = ?
@@ -1003,22 +1009,65 @@ class OAuthStore:
                   AND t.revoked_at IS NULL
                   AND c.revoked_at IS NULL
                 """,
-                (old_token_hash, client_id),
+                (token_hash, client_id),
             ).fetchone()
             if row is not None and (row["expires_at"] is None or float(row["expires_at"]) > now):
-                cur = conn.execute(
-                    "UPDATE tokens SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL",
-                    (now, old_token_hash),
-                )
-                if cur.rowcount == 1:
-                    rotated = self._insert_token(
+                should_rotate = bool(row["rotate_refresh_tokens"]) if rotate is None else rotate
+                if should_rotate:
+                    cur = conn.execute(
+                        "UPDATE tokens SET revoked_at = ? "
+                        "WHERE token_hash = ? AND revoked_at IS NULL",
+                        (now, token_hash),
+                    )
+                    if cur.rowcount == 1:
+                        new_refresh_token, new_refresh_rec = self._insert_token(
+                            conn,
+                            token_type=TokenKind.REFRESH,
+                            client_id=client_id,
+                            ttl_seconds=refresh_ttl_seconds,
+                            label="",
+                            now=now,
+                        )
+                        access_token, access_rec = self._insert_token(
+                            conn,
+                            token_type=TokenKind.ACCESS,
+                            client_id=client_id,
+                            ttl_seconds=access_ttl_seconds,
+                            label="",
+                            now=now,
+                        )
+                        issued = IssuedTokenPair(
+                            access_token=access_token,
+                            refresh_token=new_refresh_token,
+                            access_record=access_rec,
+                            refresh_record=new_refresh_rec,
+                        )
+                else:
+                    access_token, access_rec = self._insert_token(
                         conn,
-                        token_type=TokenKind.REFRESH,
+                        token_type=TokenKind.ACCESS,
                         client_id=client_id,
-                        ttl_seconds=refresh_ttl_seconds,
+                        ttl_seconds=access_ttl_seconds,
                         label="",
                         now=now,
                     )
+                    existing_refresh_rec = TokenRecord(
+                        token_hash=str(row["token_hash"]),
+                        token_type=TokenKind.REFRESH,
+                        client_id=client_id,
+                        label=str(row["label"]),
+                        created_at=float(row["created_at"]),
+                        expires_at=(
+                            None if row["expires_at"] is None else float(row["expires_at"])
+                        ),
+                        revoked_at=None,
+                    )
+                    issued = IssuedTokenPair(
+                        access_token=access_token,
+                        refresh_token=refresh_token,
+                        access_record=access_rec,
+                        refresh_record=existing_refresh_rec,
+                    )
         if did_prune:
             self._last_prune_at = now
-        return rotated
+        return issued

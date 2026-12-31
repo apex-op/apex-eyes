@@ -780,6 +780,8 @@ async def _build_git_readonly_cmd_and_env(
         "--no-pager",
         "--no-optional-locks",
         "-c",
+        "core.bare=false",
+        "-c",
         "core.fsmonitor=false",
         "-c",
         "core.hooksPath=/dev/null",
@@ -795,6 +797,10 @@ async def _build_git_readonly_cmd_and_env(
         "gc.auto=0",
         "-c",
         "diff.external=",
+        "-c",
+        "diff.submodule=short",
+        "-c",
+        "status.submoduleSummary=false",
         "-c",
         "log.showSignature=false",
         "-c",
@@ -843,7 +849,16 @@ async def _build_git_readonly_cmd_and_env(
                     f"filter.{filter_name}.required=false",
                 ]
             )
-    for safe_dir in git_ctx.safe_dirs:
+
+    effective_git_dir = (
+        git_ctx.git_dir if git_ctx.git_dir is not None else git_ctx.repo.root / ".git"
+    )
+    effective_work_tree = git_ctx.work_tree if git_ctx.work_tree is not None else git_ctx.repo.root
+    safe_dirs: list[Path] = list(git_ctx.safe_dirs)
+    for extra_safe_dir in (effective_git_dir, effective_work_tree):
+        if extra_safe_dir not in safe_dirs:
+            safe_dirs.append(extra_safe_dir)
+    for safe_dir in safe_dirs:
         cmd.extend(["-c", f"safe.directory={safe_dir}"])
     cmd.extend(args)
 
@@ -857,16 +872,14 @@ async def _build_git_readonly_cmd_and_env(
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": "/dev/null",
         "GIT_ALLOW_PROTOCOL": "",
+        "GIT_DIR": str(effective_git_dir),
+        "GIT_WORK_TREE": str(effective_work_tree),
     }
     if env_config_pairs:
         env["GIT_CONFIG_COUNT"] = str(len(env_config_pairs))
         for idx, (cfg_key, cfg_val) in enumerate(env_config_pairs):
             env[f"GIT_CONFIG_KEY_{idx}"] = cfg_key
             env[f"GIT_CONFIG_VALUE_{idx}"] = cfg_val
-    if git_ctx.git_dir is not None:
-        env["GIT_DIR"] = str(git_ctx.git_dir)
-    if git_ctx.work_tree is not None:
-        env["GIT_WORK_TREE"] = str(git_ctx.work_tree)
 
     return cmd, env
 

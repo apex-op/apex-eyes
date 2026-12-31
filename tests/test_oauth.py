@@ -761,3 +761,112 @@ async def test_exchange_cache_and_code_locks_evict_promptly_via_timer_and_close(
         finally:
             service.close()
             store.close()
+
+
+@pytest.mark.anyio
+async def test_concurrent_rotating_refresh_and_non_rotating_rejections(tmp_path: Path) -> None:
+    _, _, store, http = _make_stack(tmp_path)
+    verifier, challenge = _pkce_pair()
+    redirect_uri = "https://client.example/cb"
+
+    rotating = store.create_client("Rotating", [redirect_uri], rotate_refresh_tokens=True)
+    static_a = store.create_client("Static A", [redirect_uri], rotate_refresh_tokens=False)
+    static_b = store.create_client("Static B", [redirect_uri], rotate_refresh_tokens=False)
+
+    async with http:
+        try:
+            # 1. Rotating client: concurrent refresh race allows strictly one 200 and zero orphans.
+            code = store.create_auth_code(
+                client_id=rotating.client.client_id,
+                redirect_uri=redirect_uri,
+                code_challenge=challenge,
+            )
+            initial_resp = await http.post(
+                "/oauth/token",
+                data={
+                    "grant_type": "authorization_code",
+                    "client_id": rotating.client.client_id,
+                    "client_secret": rotating.client_secret,
+                    "code": code,
+                    "redirect_uri": redirect_uri,
+                    "code_verifier": verifier,
+                },
+            )
+            assert initial_resp.status_code == 200
+            initial_tokens = initial_resp.json()
+            access_before = len(store.list_tokens(token_type="access"))
+            assert access_before == 1
+
+            race_responses = await asyncio.gather(
+                *(
+                    http.post(
+                        "/oauth/token",
+                        data={
+                            "grant_type": "refresh_token",
+                            "client_id": rotating.client.client_id,
+                            "client_secret": rotating.client_secret,
+                            "refresh_token": initial_tokens["refresh_token"],
+                        },
+                    )
+                    for _ in range(4)
+                )
+            )
+            ok_resps = [r for r in race_responses if r.status_code == 200]
+            err_resps = [r for r in race_responses if r.status_code == 400]
+            assert len(ok_resps) == 1
+            assert len(err_resps) == 3
+            assert all(r.json()["error"] == "invalid_grant" for r in err_resps)
+
+            # Strictly one new access token (2 total) and one active replacement refresh token.
+            active_access = store.list_tokens(token_type="access")
+            active_refresh = store.list_tokens(token_type="refresh")
+            assert len(active_access) == access_before + 1
+            assert len(active_refresh) == 1
+            assert store.verify_token(initial_tokens["refresh_token"]) is None
+            assert store.verify_token(ok_resps[0].json()["refresh_token"]) is not None
+            assert store.verify_token(ok_resps[0].json()["access_token"]) is not None
+
+            # 2. Non-rotating invalid, cross-client, access-as-refresh, and revoked rejections.
+            a_refresh, _ = store.issue_token(
+                token_type="refresh", client_id=static_a.client.client_id, ttl_seconds=3600
+            )
+            a_access, _ = store.issue_token(
+                token_type="access", client_id=static_a.client.client_id, ttl_seconds=3600
+            )
+            b_refresh, _ = store.issue_token(
+                token_type="refresh", client_id=static_b.client.client_id, ttl_seconds=3600
+            )
+            revoked_refresh, _ = store.issue_token(
+                token_type="refresh", client_id=static_a.client.client_id, ttl_seconds=3600
+            )
+            assert store.revoke_token(revoked_refresh) is True
+
+            access_count_before_rejects = len(store.list_tokens(token_type="access"))
+            for bad_refresh in ("nonexistent-refresh-token", b_refresh, a_access, revoked_refresh):
+                bad_resp = await http.post(
+                    "/oauth/token",
+                    data={
+                        "grant_type": "refresh_token",
+                        "client_id": static_a.client.client_id,
+                        "client_secret": static_a.client_secret,
+                        "refresh_token": bad_refresh,
+                    },
+                )
+                assert bad_resp.status_code == 400
+                assert bad_resp.json()["error"] == "invalid_grant"
+            assert len(store.list_tokens(token_type="access")) == access_count_before_rejects
+
+            # Sanity: valid non-rotating refresh token still succeeds and keeps the same token.
+            ok_static = await http.post(
+                "/oauth/token",
+                data={
+                    "grant_type": "refresh_token",
+                    "client_id": static_a.client.client_id,
+                    "client_secret": static_a.client_secret,
+                    "refresh_token": a_refresh,
+                },
+            )
+            assert ok_static.status_code == 200
+            assert ok_static.json()["refresh_token"] == a_refresh
+        finally:
+            store.close()

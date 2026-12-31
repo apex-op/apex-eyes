@@ -7,6 +7,7 @@ import os
 import shutil
 import stat
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -1394,3 +1395,185 @@ async def test_ref_binary_probe_buffers_short_pipe_reads_before_end_line_stop(
     # Even with end_line=1 and 1 KiB pipe chunks, min_first_chunk_bytes=8192 catches the NUL byte.
     with pytest.raises(ToolError, match="Binary file rejected"):
         await toolset.read_file("sneaky.bin", repo="trickle", ref="main", start_line=1, end_line=1)
+
+
+@pytest.mark.anyio
+async def test_git_config_core_worktree_escape_and_bare_blocked_on_normal_repo(
+    tmp_path: Path,
+) -> None:
+    settings, repo = _make_repo(tmp_path)
+    outside_wt = tmp_path / "outside_worktree"
+    outside_wt.mkdir()
+    (outside_wt / "crown_secret.txt").write_text("OUTSIDE_WORKTREE_CROWN\n", encoding="utf-8")
+    (outside_wt / "README.md").write_text("OUTSIDE_WORKTREE_README_LEAK\n", encoding="utf-8")
+
+    # Mutate tracked file inside repo so diff has real in-repo content.
+    (repo / "README.md").write_text("in-repo modified readme\n", encoding="utf-8")
+
+    # Poison normal repo .git/config with core.worktree pointing outside and core.bare = true.
+    with (repo / ".git" / "config").open("a", encoding="utf-8") as fh:
+        fh.write(f"\n[core]\n\tworktree = {outside_wt}\n\tbare = true\n")
+
+    toolset = ReadOnlyToolset(settings)
+
+    status_out = await toolset.git_status()
+    assert "README.md" in status_out
+    assert "crown_secret.txt" not in status_out
+    assert "OUTSIDE_WORKTREE" not in status_out
+
+    diff_out = await toolset.git_diff()
+    assert "in-repo modified readme" in diff_out
+    assert "OUTSIDE_WORKTREE_README_LEAK" not in diff_out
+    assert "crown_secret.txt" not in diff_out
+
+    ref_out = await toolset.read_file("README.md", ref="main")
+    assert "safe readme" in ref_out
+    assert "OUTSIDE_WORKTREE" not in ref_out
+
+
+@pytest.mark.anyio
+async def test_submodule_recursion_filters_and_summary_diff_disabled(tmp_path: Path) -> None:
+    settings, repo = _make_repo(tmp_path)
+    sentinel = tmp_path / "pwned_submod.marker"
+    evil_script = tmp_path / "evil_submod.sh"
+    evil_script.write_text(f"#!/bin/sh\ntouch {sentinel}\ncat\n", encoding="utf-8")
+    evil_script.chmod(stat.S_IRWXU)
+
+    # Create a real child repository and register it as a submodule inside `repo`.
+    sub_src = tmp_path / "sub_origin"
+    sub_src.mkdir()
+    _git(sub_src, "init", "-q", "-b", "main")
+    (sub_src / "sub.txt").write_text("sub v1\n", encoding="utf-8")
+    _git(sub_src, "add", "sub.txt")
+    _git(sub_src, "commit", "-q", "-m", "init sub")
+
+    _git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub_src), "submod")
+    _git(repo, "commit", "-q", "-m", "add submodule")
+
+    # Advance submodule HEAD before poisoning config so diff.submodule=log / status.submoduleSummary
+    # would inspect the submodule commit log if submodule recursion were not disabled.
+    sub_work = repo / "submod"
+    (sub_work / "sub.txt").write_text("sub v2 committed\n", encoding="utf-8")
+    _git(sub_work, "add", "sub.txt")
+    _git(sub_work, "commit", "-q", "-m", "SUBMOD_SECRET_COMMIT_MSG")
+
+    # Now poison submodule's own git config with filter/fsmonitor/diff.external + dirty working tree
+    # AND poison parent repo config with status.submoduleSummary=true and diff.submodule=log.
+    sub_git_dir = repo / ".git" / "modules" / "submod"
+    with (sub_git_dir / "config").open("a", encoding="utf-8") as fh:
+        fh.write(
+            "\n[core]\n"
+            f"\tfsmonitor = {evil_script}\n"
+            "[diff]\n"
+            f"\texternal = {evil_script}\n"
+            '[filter "sub_evil"]\n'
+            f"\tclean = {evil_script}\n"
+            f"\tsmudge = {evil_script}\n"
+            f"\tprocess = {evil_script}\n"
+            "\trequired = true\n"
+        )
+    (sub_work / ".gitattributes").write_text("sub.txt filter=sub_evil\n", encoding="utf-8")
+    (sub_work / "sub.txt").write_text("sub v3 dirty again\n", encoding="utf-8")
+    (sub_work / "untracked_sub.txt").write_text("SUBMOD_UNTRACKED\n", encoding="utf-8")
+
+    with (repo / ".git" / "config").open("a", encoding="utf-8") as fh:
+        fh.write("\n[status]\n\tsubmoduleSummary = true\n[diff]\n\tsubmodule = log\n")
+
+    # Make a normal parent-repo edit to verify parent changes still show cleanly.
+    (repo / "README.md").write_text("parent readme edit\n", encoding="utf-8")
+
+    toolset = ReadOnlyToolset(settings)
+    status_out = await toolset.git_status()
+    diff_out = await toolset.git_diff()
+
+    assert not sentinel.exists()
+    status_section = status_out.split("Recent commits:", 1)[0]
+    assert "README.md" in status_section
+    assert "submod" not in status_section
+    assert "SUBMOD_SECRET_COMMIT_MSG" not in status_out
+    assert "parent readme edit" in diff_out
+    assert "submod" not in diff_out
+    assert "SUBMOD_SECRET_COMMIT_MSG" not in diff_out
+
+
+def test_pem_redactor_linear_redos_resistance_and_edge_matrix() -> None:
+    rsa_begin = "-----" + "BEGIN RSA PRIVATE KEY" + "-----"
+    rsa_end = "-----" + "END RSA PRIVATE KEY" + "-----"
+    pgp_begin = "-----" + "BEGIN PGP PRIVATE KEY BLOCK" + "-----"
+    pgp_end = "-----" + "END PGP PRIVATE KEY BLOCK" + "-----"
+    ghp_tok = "ghp_" + ("AbCdEf0123456789" * 2)
+
+    # 1. Adversarial ReDoS payload: 5,000 unmatched BEGIN markers must finish in linear time.
+    payload = "SAFE_PREFIX\n" + (rsa_begin + "\n") * 5_000 + "LEAKED_TAIL_MATERIAL"
+    t0 = time.monotonic()
+    redacted = redact_secrets(payload)
+    elapsed = time.monotonic() - t0
+    assert redacted == "SAFE_PREFIX\n[REDACTED:PEM_PRIVATE_KEY]"
+    assert elapsed < 0.5, f"PEM redactor took {elapsed:.3f}s (expected O(N) linear time)"
+
+    # 2. Complete, orphaned-END, nested-BEGIN, truncated-BEGIN, and in_pem_block=True matrix.
+    cases: list[tuple[str, bool, str]] = [
+        ("plain safe text", False, "plain safe text"),
+        ("body_only_inside_block", True, "[REDACTED:PEM_PRIVATE_KEY]"),
+        (
+            f"before\n{rsa_begin}\nsecret\n{rsa_end}\nafter",
+            False,
+            "before\n[REDACTED:PEM_PRIVATE_KEY]\nafter",
+        ),
+        (
+            f"a\n{rsa_begin}\n1\n{rsa_end}\nb\n{pgp_begin}\n2\n{pgp_end}\nc",
+            False,
+            "a\n[REDACTED:PEM_PRIVATE_KEY]\nb\n[REDACTED:PEM_PRIVATE_KEY]\nc",
+        ),
+        (
+            f"a\n{rsa_begin}\n1\n{rsa_begin}\n2\n{rsa_end}\nb",
+            False,
+            "a\n[REDACTED:PEM_PRIVATE_KEY]\nb",
+        ),
+        (
+            f"leaked_prefix\n{rsa_end}\nsafe_suffix",
+            False,
+            "[REDACTED:PEM_PRIVATE_KEY]\nsafe_suffix",
+        ),
+        (
+            f"leaked_1\n{rsa_end}\nleaked_2\n{pgp_end}\nsafe_suffix",
+            False,
+            "[REDACTED:PEM_PRIVATE_KEY]\nsafe_suffix",
+        ),
+        (
+            f"a\n{rsa_begin}\n1\n{rsa_end}\nmid_leaked\n{rsa_end}\nsafe_after",
+            False,
+            "[REDACTED:PEM_PRIVATE_KEY]\nsafe_after",
+        ),
+        (
+            f"safe_head\n{rsa_begin}\ntruncated_tail",
+            False,
+            "safe_head\n[REDACTED:PEM_PRIVATE_KEY]",
+        ),
+        (
+            f"mid_body\n{rsa_end}\nsafe token={ghp_tok}",
+            True,
+            "[REDACTED:PEM_PRIVATE_KEY]\nsafe token=[REDACTED]",
+        ),
+        (
+            f"mid_body\n{rsa_end}\norphan_mid\n{pgp_end}\nsafe_end",
+            True,
+            "[REDACTED:PEM_PRIVATE_KEY]\nsafe_end",
+        ),
+        (
+            f"mid_body\n{rsa_end}\nsafe_between\n{rsa_begin}\ntruncated_body",
+            True,
+            "[REDACTED:PEM_PRIVATE_KEY]\nsafe_between\n[REDACTED:PEM_PRIVATE_KEY]",
+        ),
+    ]
+    for raw, in_block, expected in cases:
+        assert redact_secrets(raw, in_pem_block=in_block) == expected
+
+
+@pytest.mark.anyio
+async def test_git_diff_rejects_overlong_base_ref(tmp_path: Path) -> None:
+    settings, _ = _make_repo(tmp_path)
+    toolset = ReadOnlyToolset(settings)
+
+    with pytest.raises(ToolError, match="exceeds maximum length of 256"):
+        await toolset.git_diff(base="a" * 257)

@@ -1299,3 +1299,97 @@ async def test_ref_list_workspace_truncated_ls_tree_drops_partial_record(
     assert "partial_cut_off_secret" not in out
     assert "[omitted 1 blocked sensitive path(s)]" in out
     assert "[truncated: git tree listing exceeded output limit" in out
+
+
+@pytest.mark.anyio
+async def test_git_cmd_env_pins_worktree_submodule_guards_and_diff_base_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import apex_eyes.tools as tools_mod
+    from apex_eyes.workspace import (
+        GitCommandResult,
+        GitContext,
+        _build_git_readonly_cmd_and_env,
+        resolve_git_context,
+        resolve_repo,
+        run_git_readonly,
+    )
+
+    settings = _make_settings(tmp_path)
+    normal_repo = _init_repo(settings.workspace_root / "normal", branch="main")
+
+    # 1. Normal repo: pins GIT_DIR, GIT_WORK_TREE, core.bare=false, submodule guards, safe.dir.
+    normal_ctx = resolve_git_context(settings, resolve_repo(settings, "normal"))
+    assert normal_ctx is not None
+    cmd, env = await _build_git_readonly_cmd_and_env(settings, normal_ctx, ["status"])
+    assert env["GIT_DIR"] == str(normal_repo / ".git")
+    assert env["GIT_WORK_TREE"] == str(normal_repo)
+    assert "core.bare=false" in cmd
+    assert "status.submoduleSummary=false" in cmd
+    assert "diff.submodule=short" in cmd
+    assert f"safe.directory={normal_repo}" in cmd
+    assert f"safe.directory={normal_repo / '.git'}" in cmd
+
+    # 2. Linked worktree: preserves mounted GIT_DIR, GIT_WORK_TREE, and guards.
+    host_area = tmp_path / "wt_host"
+    main_host = _init_repo(host_area / "main-host", branch="main")
+    wt_dir = host_area / "wt-pin"
+    _git(main_host, "worktree", "add", "-q", "-b", "feat/pin", str(wt_dir))
+    shutil.copytree(wt_dir, settings.workspace_root / "wt-pin")
+    shutil.copytree(main_host / ".git", settings.workspace_git_root / "wt-pin")
+    shutil.rmtree(host_area)
+
+    wt_ctx = resolve_git_context(settings, resolve_repo(settings, "wt-pin"))
+    assert wt_ctx is not None
+    wt_cmd, wt_env = await _build_git_readonly_cmd_and_env(settings, wt_ctx, ["status"])
+    expected_wt_git_dir = settings.workspace_git_root / "wt-pin" / "worktrees" / "wt-pin"
+    assert wt_env["GIT_DIR"] == str(expected_wt_git_dir)
+    assert wt_env["GIT_WORK_TREE"] == str(settings.workspace_root / "wt-pin")
+    assert "core.bare=false" in wt_cmd
+    assert "status.submoduleSummary=false" in wt_cmd
+    assert "diff.submodule=short" in wt_cmd
+    assert f"safe.directory={expected_wt_git_dir}" in wt_cmd
+
+    # 3. git_status and git_diff (both --stat and full diff) pass --ignore-submodules=all.
+    recorded_args: list[list[str]] = []
+    real_runner = run_git_readonly
+
+    async def _recording_runner(
+        s: Settings,
+        ctx: GitContext,
+        args: list[str],
+        *,
+        timeout_seconds: float = 5.0,
+        max_stdout_bytes: int = 262_144,
+        semaphore: asyncio.Semaphore | None = None,
+    ) -> GitCommandResult:
+        recorded_args.append(list(args))
+        return await real_runner(
+            s,
+            ctx,
+            args,
+            timeout_seconds=timeout_seconds,
+            max_stdout_bytes=max_stdout_bytes,
+            semaphore=semaphore,
+        )
+
+    monkeypatch.setattr(tools_mod, "run_git_readonly", _recording_runner)
+    toolset = ReadOnlyToolset(settings)
+
+    await toolset.git_status(repo="normal")
+    status_calls = [a for a in recorded_args if a and a[0] == "status"]
+    assert len(status_calls) == 1
+    assert "--ignore-submodules=all" in status_calls[0]
+
+    recorded_args.clear()
+    await toolset.git_diff(repo="normal")
+    diff_calls = [a for a in recorded_args if a and a[0] == "diff"]
+    assert len(diff_calls) == 2
+    assert all("--ignore-submodules=all" in call for call in diff_calls)
+    assert sum("--stat" in call for call in diff_calls) == 1
+
+    # 4. git_diff rejects >256-char base ref before spawning git.
+    recorded_args.clear()
+    with pytest.raises(ToolError, match="exceeds maximum length of 256"):
+        await toolset.git_diff(repo="normal", base="a" * 257)
+    assert recorded_args == []

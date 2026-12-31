@@ -1618,7 +1618,13 @@ class ReadOnlyToolset:
             run_git_readonly(
                 self._settings,
                 git_ctx,
-                ["status", "--porcelain=v2", "--branch", "--untracked-files=normal"],
+                [
+                    "status",
+                    "--porcelain=v2",
+                    "--branch",
+                    "--untracked-files=normal",
+                    "--ignore-submodules=all",
+                ],
                 timeout_seconds=DEFAULT_GIT_TIMEOUT_SECONDS,
                 semaphore=self._subprocess_semaphore,
             ),
@@ -1764,6 +1770,10 @@ class ReadOnlyToolset:
             candidate = base.strip()
             if not candidate:
                 raise ToolError("base ref must not be empty when provided.")
+            if len(candidate) > _MAX_GIT_REF_LENGTH:
+                raise ToolError(
+                    f"base ref exceeds maximum length of {_MAX_GIT_REF_LENGTH} characters."
+                )
             if candidate.startswith("-"):
                 raise ToolError("base ref must not start with '-'.")
             if not _SAFE_GIT_REF_RE.fullmatch(candidate):
@@ -1785,6 +1795,7 @@ class ReadOnlyToolset:
             "--no-color",
             "--src-prefix=a/",
             "--dst-prefix=b/",
+            "--ignore-submodules=all",
         ]
         if staged:
             common_args.append("--cached")

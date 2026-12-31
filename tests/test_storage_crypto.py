@@ -21,7 +21,7 @@ from apex_eyes.crypto import (
     verify_csrf_token,
     verify_pkce_s256,
 )
-from apex_eyes.storage import SCHEMA_VERSION, OAuthStore
+from apex_eyes.storage import SCHEMA_VERSION, OAuthStore, TokenKind, _validate_redirect_uri
 
 
 class FakeClock:
@@ -468,3 +468,193 @@ def test_prune_expired_and_periodic_throttled_pruning(tmp_path: Path) -> None:
             for r in store._conn.execute("SELECT code_hash FROM pairing_codes").fetchall()
         }
         assert sha256_hex(short_pair) not in pairs_after
+
+
+def test_refresh_grant_non_rotating_rotating_and_rollback_atomicity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = tmp_path / "refresh_grant.sqlite3"
+    clock = FakeClock(1_700_000_000.0)
+
+    with OAuthStore(db_path, clock=clock) as store:
+        static_c = store.create_client(
+            "Static", ["https://client.example/cb"], rotate_refresh_tokens=False
+        )
+        rot_c = store.create_client(
+            "Rotating", ["https://client.example/cb"], rotate_refresh_tokens=True
+        )
+
+        # 1. Non-rotating refresh keeps refresh token and mints active access token.
+        static_rt, static_rt_rec = store.issue_token(
+            token_type="refresh", client_id=static_c.client.client_id, ttl_seconds=3600
+        )
+        issued_static = store.refresh_grant(
+            refresh_token=static_rt,
+            client_id=static_c.client.client_id,
+            access_ttl_seconds=600,
+            refresh_ttl_seconds=3600,
+        )
+        assert issued_static is not None
+        assert issued_static.refresh_token == static_rt
+        assert issued_static.refresh_record.token_hash == static_rt_rec.token_hash
+        assert store.verify_token(issued_static.access_token) is not None
+        assert store.verify_token(static_rt) is not None
+
+        # Wrong client, wrong token type, unknown, expired, revoked all return None.
+        access_tok = issued_static.access_token
+        kill_tok, _ = store.issue_token(token_type="kill", label="k")
+        assert (
+            store.refresh_grant(
+                refresh_token=static_rt,
+                client_id=rot_c.client.client_id,
+                access_ttl_seconds=600,
+                refresh_ttl_seconds=3600,
+            )
+            is None
+        )
+        assert (
+            store.refresh_grant(
+                refresh_token=access_tok,
+                client_id=static_c.client.client_id,
+                access_ttl_seconds=600,
+                refresh_ttl_seconds=3600,
+            )
+            is None
+        )
+        assert (
+            store.refresh_grant(
+                refresh_token=kill_tok,
+                client_id=static_c.client.client_id,
+                access_ttl_seconds=600,
+                refresh_ttl_seconds=3600,
+            )
+            is None
+        )
+        assert (
+            store.refresh_grant(
+                refresh_token="",
+                client_id=static_c.client.client_id,
+                access_ttl_seconds=600,
+                refresh_ttl_seconds=3600,
+            )
+            is None
+        )
+
+        # Explicit rotate=True override rotates a non-rotating client's refresh token.
+        override_rot = store.refresh_grant(
+            refresh_token=static_rt,
+            client_id=static_c.client.client_id,
+            access_ttl_seconds=600,
+            refresh_ttl_seconds=3600,
+            rotate=True,
+        )
+        assert override_rot is not None
+        assert override_rot.refresh_token != static_rt
+        assert store.verify_token(static_rt) is None
+        assert store.verify_token(override_rot.refresh_token) is not None
+
+        # 2. Rotating client atomically revokes old refresh token and mints replacement + access.
+        rot_rt, _ = store.issue_token(
+            token_type="refresh", client_id=rot_c.client.client_id, ttl_seconds=3600
+        )
+        rot_issued = store.refresh_grant(
+            refresh_token=rot_rt,
+            client_id=rot_c.client.client_id,
+            access_ttl_seconds=600,
+            refresh_ttl_seconds=3600,
+        )
+        assert rot_issued is not None
+        assert rot_issued.refresh_token != rot_rt
+        assert store.verify_token(rot_rt) is None
+        assert store.verify_token(rot_issued.refresh_token) is not None
+        assert store.verify_token(rot_issued.access_token) is not None
+
+        # Replaying old refresh token returns None.
+        assert (
+            store.refresh_grant(
+                refresh_token=rot_rt,
+                client_id=rot_c.client.client_id,
+                access_ttl_seconds=600,
+                refresh_ttl_seconds=3600,
+            )
+            is None
+        )
+
+        # 3. Rollback atomicity: failure inserting access token rolls back refresh revocation.
+        active_rt = rot_issued.refresh_token
+        tokens_before = store.list_tokens(include_revoked=True)
+        real_insert = store._insert_token
+
+        def _fail_on_access(
+            conn: sqlite3.Connection,
+            *,
+            token_type: Any,
+            client_id: str | None,
+            ttl_seconds: int | None,
+            label: str,
+            now: float,
+        ) -> Any:
+            if TokenKind(token_type) is TokenKind.ACCESS:
+                raise sqlite3.OperationalError("simulated access insert failure")
+            return real_insert(
+                conn,
+                token_type=token_type,
+                client_id=client_id,
+                ttl_seconds=ttl_seconds,
+                label=label,
+                now=now,
+            )
+
+        monkeypatch.setattr(store, "_insert_token", _fail_on_access)
+        with pytest.raises(sqlite3.OperationalError, match="simulated access insert failure"):
+            store.refresh_grant(
+                refresh_token=active_rt,
+                client_id=rot_c.client.client_id,
+                access_ttl_seconds=600,
+                refresh_ttl_seconds=3600,
+            )
+        monkeypatch.setattr(store, "_insert_token", real_insert)
+
+        # Original refresh token remains active and zero orphaned rows were committed.
+        assert store.verify_token(active_rt) is not None
+        assert store.list_tokens(include_revoked=True) == tokens_before
+
+        # 4. Expired refresh token returns None.
+        clock.advance(3601.0)
+        assert (
+            store.refresh_grant(
+                refresh_token=active_rt,
+                client_id=rot_c.client.client_id,
+                access_ttl_seconds=600,
+                refresh_ttl_seconds=3600,
+            )
+            is None
+        )
+
+
+def test_validate_redirect_uri_rejects_bare_hash_fragment_and_del(tmp_path: Path) -> None:
+    valid_uri = "https://client.example/oauth/callback?mode=mcp"
+    assert _validate_redirect_uri(valid_uri) == valid_uri
+
+    for bad_fragment in (
+        "https://client.example/cb#",
+        "https://client.example/cb#frag",
+        "https://client.example/cb?x=1#",
+    ):
+        with pytest.raises(ValueError, match="fragment"):
+            _validate_redirect_uri(bad_fragment)
+
+    for bad_ctrl in (
+        "https://client.example/cb\x7f",
+        "https://client.example/cb\x00",
+        "https://client.example/cb\n",
+    ):
+        with pytest.raises(ValueError, match="invalid characters"):
+            _validate_redirect_uri(bad_ctrl)
+
+    with OAuthStore(tmp_path / "redirect.sqlite3") as store:
+        with pytest.raises(ValueError, match="fragment"):
+            store.create_client("Bad Frag", ["https://client.example/cb#"])
+        with pytest.raises(ValueError, match="invalid characters"):
+            store.create_client("Bad Del", ["https://client.example/cb\x7f"])
