@@ -377,7 +377,6 @@
       border-top: 1px solid var(--border-subtle);
       display: flex;
       flex-direction: column;
-      gap: 8px;
     }
 
     .btn-kill {
@@ -424,13 +423,17 @@
     }
 
     .message {
-      margin: 0;
+      margin: 8px 0 0;
       font-size: 11px;
       color: var(--text-secondary);
     }
 
-    .message[hidden],
-    .message:empty,
+    .message:empty {
+      margin: 0;
+      height: 0;
+      overflow: hidden;
+    }
+
     .btn-grant-host[hidden] {
       display: none;
     }
@@ -487,7 +490,7 @@
       <button id="grant-host-btn" type="button" class="btn-primary btn-grant-host" hidden>Grant Host Permission</button>
       <div class="kill-footer">
         <button id="kill-btn" type="button" class="btn-kill" data-state="idle">Kill Switch</button>
-        <p id="status-message" class="message" role="status" aria-live="polite" hidden></p>
+        <p id="status-message" class="message" role="status" aria-live="polite"></p>
       </div>
     </section>
 

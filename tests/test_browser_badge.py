@@ -203,11 +203,15 @@ def test_static_security_invariants_and_apex_slate_theme() -> None:
         "padding: var(--card-pad);",
         ".kill-footer {",
         "border-top: 1px solid var(--border-subtle);",
-        ".message[hidden],",
-        ".message:empty,",
+        "margin: 8px 0 0;",
+        ".message:empty {",
+        "height: 0;",
+        "overflow: hidden;",
         ".btn-grant-host[hidden]",
     ):
         assert layout_token in popup_html, f"Expected layout token {layout_token!r} in popup.html"
+    assert ".message[hidden]" not in popup_html
+    assert "statusMessage.hidden" not in (BADGE_DIR / "popup.js").read_text(encoding="utf-8")
 
     status_chip_match = re.search(r'<span\b[^>]*\bid="status-chip"[^>]*>', popup_html)
     assert status_chip_match is not None, "#status-chip element missing from popup.html"
@@ -223,7 +227,10 @@ def test_static_security_invariants_and_apex_slate_theme() -> None:
 
     status_message_match = re.search(r'<p\b[^>]*\bid="status-message"[^>]*>', popup_html)
     assert status_message_match is not None, "#status-message element missing from popup.html"
-    assert re.search(r"\bhidden\b", status_message_match.group(0)) is not None
+    status_message_tag = status_message_match.group(0)
+    assert 'role="status"' in status_message_tag
+    assert 'aria-live="polite"' in status_message_tag
+    assert re.search(r"\bhidden\b", status_message_tag) is None
 
     settings_panel_match = re.search(r'<section\b[^>]*\bid="settings-panel"[^>]*>', popup_html)
     assert settings_panel_match is not None, "#settings-panel element missing from popup.html"
@@ -324,6 +331,8 @@ def test_shared_validators_and_kill_switch_state_machine() -> None:
             { ok: false, code: shared.KILL_ERROR_CODES.AUTH_ERROR, status: 401 },
             { ok: false, code: shared.KILL_ERROR_CODES.HTTP_ERROR, status: 502 },
             { ok: false, code: shared.KILL_ERROR_CODES.NETWORK_ERROR },
+            { ok: false, code: shared.KILL_ERROR_CODES.TIMEOUT_ERROR },
+            { ok: false, code: shared.KILL_ERROR_CODES.INTERNAL_ERROR },
           ];
           const errorLabels = [];
           for (const resp of errorCases) {
@@ -341,6 +350,16 @@ def test_shared_validators_and_kill_switch_state_machine() -> None:
             }
           }
 
+          // Throwing sendKill() must map to INTERNAL_ERROR ("Error"),
+          // NOT NETWORK_ERROR ("Unreachable").
+          const ctrlThrow = shared.createKillSwitchController({
+            sendKill: async () => { throw new Error("worker died"); },
+            setTimer,
+            clearTimer,
+          });
+          await ctrlThrow.handleClick();
+          const throwState = await ctrlThrow.handleClick();
+
           process.stdout.write(JSON.stringify({
             origins,
             tokens,
@@ -356,6 +375,7 @@ def test_shared_validators_and_kill_switch_state_machine() -> None:
             stopped,
             stoppedCallbackFired,
             errorLabels,
+            throwState,
           }));
         })();
         """
@@ -430,7 +450,11 @@ def test_shared_validators_and_kill_switch_state_machine() -> None:
         "Auth error",
         "Error 502",
         "Unreachable",
+        "Timed out",
+        "Error",
     ]
+    assert result["throwState"]["status"] == "error"
+    assert result["throwState"]["label"] == "Error"
 
 
 def test_service_worker_sender_isolation_live_status_and_shutdown() -> None:
@@ -563,6 +587,21 @@ def test_service_worker_sender_isolation_live_status_and_shutdown() -> None:
               });
             }),
           });
+          const liveFastFail = await sw.handleLiveStatusRequest({
+            storage: validStorage,
+            permissions: { async contains() { return true; } },
+            fetchImpl: async () => { throw new TypeError("Failed to fetch"); },
+          });
+          const liveStorageFail = await sw.handleLiveStatusRequest({
+            storage: { async get() { throw new Error("storage offline"); } },
+            permissions: { async contains() { return true; } },
+            fetchImpl: async () => { throw new Error("should not fetch"); },
+          });
+          const livePermCheckFail = await sw.handleLiveStatusRequest({
+            storage: validStorage,
+            permissions: { async contains() { throw new Error("permissions api failed"); } },
+            fetchImpl: async () => { throw new Error("should not fetch"); },
+          });
 
           // --- POST /shutdown (handleKillRequest) ---
           let killFetchCount = 0;
@@ -605,12 +644,158 @@ def test_service_worker_sender_isolation_live_status_and_shutdown() -> None:
             permissions: { async contains() { return true; } },
             fetchImpl: async () => ({ status: 403 }),
           });
+          const killTimeout = await sw.handleKillRequest({
+            storage: validStorage,
+            permissions: { async contains() { return true; } },
+            timeoutMs: 15,
+            fetchImpl: (_url, init) => new Promise((_resolve, reject) => {
+              init.signal.addEventListener("abort", () => {
+                const err = new Error("Aborted");
+                err.name = "AbortError";
+                reject(err);
+              });
+            }),
+          });
+          const killFastFail = await sw.handleKillRequest({
+            storage: validStorage,
+            permissions: { async contains() { return true; } },
+            fetchImpl: async () => { throw new TypeError("Connection refused"); },
+          });
 
-          // --- handleGetStatus never echoes plaintext kill token ---
+          // --- handleGetStatus never echoes plaintext kill token and reports INTERNAL_ERROR ---
           const localStatus = await sw.handleGetStatus({
             storage: validStorage,
             permissions: { async contains() { return true; } },
           });
+          const localStatusStorageFail = await sw.handleGetStatus({
+            storage: { async get() { throw new Error("storage offline"); } },
+            permissions: { async contains() { return true; } },
+          });
+          const localStatusPermFail = await sw.handleGetStatus({
+            storage: validStorage,
+            permissions: { async contains() { throw new Error("perm check failed"); } },
+          });
+
+          // --- reconcileOrphanHostPermissions ---
+          const activePermSet = new Set([
+            "https://eyes.example.test/*",
+            "https://orphan-1.example.test/*",
+            "https://orphan-2.example.test/*",
+          ]);
+          const reconcileOk = await sw.reconcileOrphanHostPermissions({
+            storage: validStorage,
+            permissions: {
+              async getAll() { return { origins: Array.from(activePermSet) }; },
+              async remove({ origins }) {
+                for (const o of origins) activePermSet.delete(o);
+                return true;
+              },
+            },
+          });
+
+          // Partial revocation when batch returns false on multiple origins.
+          const partialRemovedCalls = [];
+          const reconcilePartial = await sw.reconcileOrphanHostPermissions({
+            storage: validStorage,
+            permissions: {
+              async getAll() {
+                return {
+                  origins: [
+                    "https://eyes.example.test/*",
+                    "https://removable.example.test/*",
+                    "https://stuck.example.test/*",
+                  ],
+                };
+              },
+              async remove({ origins }) {
+                partialRemovedCalls.push(origins.slice());
+                if (origins.length > 1) return false;
+                return origins[0] === "https://removable.example.test/*";
+              },
+            },
+          });
+
+          // Storage failure fails safe without revoking anything.
+          let storageFailRemoveCalled = false;
+          const reconcileStorageFail = await sw.reconcileOrphanHostPermissions({
+            storage: { async get() { throw new Error("storage error"); } },
+            permissions: {
+              async getAll() { return { origins: ["https://eyes.example.test/*"] }; },
+              async remove() { storageFailRemoveCalled = true; return true; },
+            },
+          });
+
+          // --- chrome.runtime.onMessage .catch and chrome.permissions.onAdded wiring ---
+          const fs = require("fs");
+          const vm = require("vm");
+          const swListeners = { message: [], permAdded: [] };
+          const vmPermSet = new Set([
+            "https://eyes.example.test/*",
+            "https://stray.example.test/*",
+          ]);
+          const swSandbox = {
+            URL,
+            AbortController,
+            setTimeout,
+            clearTimeout,
+            fetch: async () => { throw new Error("unused"); },
+            chrome: {
+              runtime: {
+                id: extId,
+                onMessage: { addListener(fn) { swListeners.message.push(fn); } },
+              },
+              storage: {
+                local: {
+                  async get() {
+                    return {
+                      [shared.STORAGE_KEYS.ORIGIN]: "https://eyes.example.test",
+                      [shared.STORAGE_KEYS.KILL_TOKEN]: "fixture-kill-token-value",
+                    };
+                  },
+                },
+              },
+              permissions: {
+                async contains() { return true; },
+                async getAll() { return { origins: Array.from(vmPermSet) }; },
+                async remove({ origins }) {
+                  for (const o of origins) vmPermSet.delete(o);
+                  return true;
+                },
+                onAdded: { addListener(fn) { swListeners.permAdded.push(fn); } },
+              },
+            },
+          };
+          swSandbox.globalThis = swSandbox;
+          swSandbox.self = swSandbox;
+          const swCtx = vm.createContext(swSandbox);
+          vm.runInContext(fs.readFileSync("./shared.js", "utf8"), swCtx, { filename: "shared.js" });
+          vm.runInContext(fs.readFileSync("./service_worker.js", "utf8"), swCtx, {
+            filename: "service_worker.js",
+          });
+
+          // Trigger chrome.permissions.onAdded and verify stray origin is revoked
+          // while the active origin stays granted.
+          for (const fn of swListeners.permAdded) {
+            fn({ origins: ["https://stray.example.test/*"] });
+          }
+          for (let i = 0; i < 4; i += 1) {
+            await new Promise((resolve) => setImmediate(resolve));
+          }
+          const vmPermsAfterOnAdded = Array.from(vmPermSet).sort();
+
+          // Force unexpected getter throw on chrome.permissions.contains to exercise all three
+          // chrome.runtime.onMessage .catch() handlers -> INTERNAL_ERROR.
+          swSandbox.chrome.permissions = {
+            get contains() {
+              throw new Error("unexpected permissions getter boom");
+            },
+          };
+          const dispatchSwMsg = (type) => new Promise((resolve) => {
+            swListeners.message[0]({ type }, popupSender, resolve);
+          });
+          const onMsgGetStatusErr = await dispatchSwMsg(shared.MSG.GET_STATUS);
+          const onMsgLiveErr = await dispatchSwMsg(shared.MSG.CHECK_DAEMON_STATUS);
+          const onMsgKillErr = await dispatchSwMsg(shared.MSG.KILL_FUNNEL);
 
           process.stdout.write(JSON.stringify({
             senderChecks,
@@ -625,6 +810,9 @@ def test_service_worker_sender_isolation_live_status_and_shutdown() -> None:
             liveAuth403,
             liveErr502,
             liveTimeout,
+            liveFastFail,
+            liveStorageFail,
+            livePermCheckFail,
             killFetchCount,
             killNotConfigured,
             killPermDenied,
@@ -633,7 +821,22 @@ def test_service_worker_sender_isolation_live_status_and_shutdown() -> None:
             killCapturedInit,
             killBad200,
             killAuth403,
+            killTimeout,
+            killFastFail,
             localStatus,
+            localStatusStorageFail,
+            localStatusPermFail,
+            reconcileOk,
+            activePermsAfterReconcile: Array.from(activePermSet).sort(),
+            reconcilePartial,
+            partialRemovedCalls,
+            reconcileStorageFail,
+            storageFailRemoveCalled,
+            permAddedListenerCount: swListeners.permAdded.length,
+            vmPermsAfterOnAdded,
+            onMsgGetStatusErr,
+            onMsgLiveErr,
+            onMsgKillErr,
           }));
         })();
         """
@@ -677,7 +880,10 @@ def test_service_worker_sender_isolation_live_status_and_shutdown() -> None:
     assert result["liveAuth403"]["status"] == 403
     assert result["liveErr502"]["code"] == "HTTP_ERROR"
     assert result["liveErr502"]["status"] == 502
-    assert result["liveTimeout"]["code"] == "NETWORK_ERROR"
+    assert result["liveTimeout"]["code"] == "TIMEOUT_ERROR"
+    assert result["liveFastFail"]["code"] == "NETWORK_ERROR"
+    assert result["liveStorageFail"]["code"] == "INTERNAL_ERROR"
+    assert result["livePermCheckFail"]["code"] == "INTERNAL_ERROR"
 
     assert result["killFetchCount"] == 0
     assert result["killNotConfigured"]["code"] == "NOT_CONFIGURED"
@@ -697,6 +903,8 @@ def test_service_worker_sender_isolation_live_status_and_shutdown() -> None:
     }
     assert result["killBad200"]["code"] == "HTTP_ERROR"
     assert result["killAuth403"]["code"] == "AUTH_ERROR"
+    assert result["killTimeout"]["code"] == "TIMEOUT_ERROR"
+    assert result["killFastFail"]["code"] == "NETWORK_ERROR"
 
     assert result["localStatus"] == {
         "ok": True,
@@ -707,6 +915,30 @@ def test_service_worker_sender_isolation_live_status_and_shutdown() -> None:
         "hasPermission": True,
     }
     assert "fixture-kill-token-value" not in json.dumps(result["localStatus"])
+    assert result["localStatusStorageFail"]["ok"] is False
+    assert result["localStatusStorageFail"]["code"] == "INTERNAL_ERROR"
+    assert result["localStatusPermFail"]["ok"] is False
+    assert result["localStatusPermFail"]["code"] == "INTERNAL_ERROR"
+
+    assert result["reconcileOk"] == {
+        "ok": True,
+        "removed": ["https://orphan-1.example.test/*", "https://orphan-2.example.test/*"],
+        "failed": [],
+    }
+    assert result["activePermsAfterReconcile"] == ["https://eyes.example.test/*"]
+    assert result["reconcilePartial"] == {
+        "ok": False,
+        "removed": ["https://removable.example.test/*"],
+        "failed": ["https://stuck.example.test/*"],
+    }
+    assert len(result["partialRemovedCalls"]) == 3
+    assert result["reconcileStorageFail"] == {"ok": False, "removed": [], "failed": []}
+    assert result["storageFailRemoveCalled"] is False
+    assert result["permAddedListenerCount"] == 1
+    assert result["vmPermsAfterOnAdded"] == ["https://eyes.example.test/*"]
+    assert result["onMsgGetStatusErr"]["code"] == "INTERNAL_ERROR"
+    assert result["onMsgLiveErr"]["code"] == "INTERNAL_ERROR"
+    assert result["onMsgKillErr"]["code"] == "INTERNAL_ERROR"
 
 
 _POPUP_HARNESS_JS = r"""
@@ -725,7 +957,7 @@ function makeDeferred() {
   return { promise, resolve, reject };
 }
 
-function makeEl(id, tag = "div") {
+function makeEl(id, tag = "div", docRef = null) {
   const attrs = {};
   const listeners = {};
   const el = {
@@ -741,6 +973,9 @@ function makeEl(id, tag = "div") {
     children: [],
     focus() {
       this.focusCalls += 1;
+      if (docRef) {
+        docRef.activeElement = this;
+      }
     },
     get firstChild() {
       return this.children.length > 0 ? this.children[0] : null;
@@ -800,31 +1035,40 @@ function createPopupHarness({
   let nextTimerId = 1;
   let liveCalls = 0;
 
-  const elements = {
-    "config-form": makeEl("config-form", "form"),
-    "settings-panel": makeEl("settings-panel", "section"),
-    "settings-toggle": makeEl("settings-toggle", "button"),
-    "origin-input": makeEl("origin-input", "input"),
-    "token-input": makeEl("token-input", "input"),
-    "token-hint": makeEl("token-hint", "div"),
-    "save-btn": makeEl("save-btn", "button"),
-    "clear-btn": makeEl("clear-btn", "button"),
-    "refresh-btn": makeEl("refresh-btn", "button"),
-    "status-chip": makeEl("status-chip", "span"),
-    "status-chip-label": makeEl("status-chip-label", "span"),
-    "repos-list": makeEl("repos-list", "div"),
-    "repos-empty": makeEl("repos-empty", "p"),
-    "grant-host-btn": makeEl("grant-host-btn", "button"),
-    "status-message": makeEl("status-message", "p"),
-    "kill-btn": makeEl("kill-btn", "button"),
+  const docListeners = {};
+  const docObj = {
+    activeElement: null,
+    getElementById: (id) => elements[id] || null,
+    createElement: (tag) => makeEl("", tag, docObj),
+    addEventListener(type, fn) {
+      if (!docListeners[type]) docListeners[type] = [];
+      docListeners[type].push(fn);
+    },
   };
-  // Match popup.html initial DOM state.
+
+  const elements = {
+    "config-form": makeEl("config-form", "form", docObj),
+    "settings-panel": makeEl("settings-panel", "section", docObj),
+    "settings-toggle": makeEl("settings-toggle", "button", docObj),
+    "origin-input": makeEl("origin-input", "input", docObj),
+    "token-input": makeEl("token-input", "input", docObj),
+    "token-hint": makeEl("token-hint", "div", docObj),
+    "save-btn": makeEl("save-btn", "button", docObj),
+    "clear-btn": makeEl("clear-btn", "button", docObj),
+    "refresh-btn": makeEl("refresh-btn", "button", docObj),
+    "status-chip": makeEl("status-chip", "span", docObj),
+    "status-chip-label": makeEl("status-chip-label", "span", docObj),
+    "repos-list": makeEl("repos-list", "div", docObj),
+    "repos-empty": makeEl("repos-empty", "p", docObj),
+    "grant-host-btn": makeEl("grant-host-btn", "button", docObj),
+    "status-message": makeEl("status-message", "p", docObj),
+    "kill-btn": makeEl("kill-btn", "button", docObj),
+  };
+  // Match popup.html initial DOM state (#status-message stays mounted in a11y tree).
   elements["settings-panel"].hidden = true;
   elements["settings-toggle"].setAttribute("aria-expanded", "false");
   elements["grant-host-btn"].hidden = true;
-  elements["status-message"].hidden = true;
   elements["token-input"].placeholder = "Paste kill-only token";
-  const docListeners = {};
 
   const sandbox = {
     URL,
@@ -834,14 +1078,7 @@ function createPopupHarness({
       return id;
     },
     clearTimeout(id) { timers.delete(id); },
-    document: {
-      getElementById: (id) => elements[id] || null,
-      createElement: (tag) => makeEl("", tag),
-      addEventListener(type, fn) {
-        if (!docListeners[type]) docListeners[type] = [];
-        docListeners[type].push(fn);
-      },
-    },
+    document: docObj,
     chrome: {
       runtime: {
         lastError: null,
@@ -852,6 +1089,7 @@ function createPopupHarness({
               shared,
               storageData,
               grantedPerms,
+              chrome: sandbox.chrome,
               nextLiveCall: () => {
                 liveCalls += 1;
                 return liveCalls;
@@ -955,6 +1193,8 @@ function createPopupHarness({
 
   return {
     elements,
+    document: docObj,
+    chrome: sandbox.chrome,
     docListeners,
     storageData,
     grantedPerms,
@@ -1573,8 +1813,9 @@ def test_popup_orphaned_permissions_auth_recovery_and_kill_reset_on_save() -> No
         _POPUP_HARNESS_JS
         + """
         (async () => {
-          // 1. Orphaned host permissions revoked on Save (keeping active) and on Clear;
-          //    no spurious permissions.remove when no orphans exist.
+          // 1. Orphaned host permissions revoked on initial refreshStatus() (keeping active),
+          //    on Save (for any newly appearing orphan), and on Clear; no spurious
+          //    permissions.remove when no orphans exist.
           const hOrphan = createPopupHarness({
             initialStorage: {
               apexEyesOrigin: "https://active.example.test",
@@ -1589,6 +1830,11 @@ def test_popup_orphaned_permissions_auth_recovery_and_kill_reset_on_save() -> No
             liveResponse: { ok: true, active: true, repos: ["apex-eyes"], status: 200 },
           });
           await hOrphan.flush();
+          const afterOpenOrphans = {
+            granted: Array.from(hOrphan.grantedPerms).sort(),
+            removedCalls: hOrphan.removedPermissionCalls.map((c) => c.slice().sort()),
+          };
+          hOrphan.grantedPerms.add("https://orphan-c.example.test/*");
           hOrphan.elements["origin-input"].value = "https://active.example.test";
           await hOrphan.elements["config-form"].dispatch("submit", { preventDefault() {} });
           await hOrphan.flush();
@@ -1761,6 +2007,7 @@ def test_popup_orphaned_permissions_auth_recovery_and_kill_reset_on_save() -> No
           };
 
           process.stdout.write(JSON.stringify({
+            afterOpenOrphans,
             afterSaveOrphans,
             noSpuriousRemoveOnSave,
             afterClearAll,
@@ -1776,9 +2023,16 @@ def test_popup_orphaned_permissions_auth_recovery_and_kill_reset_on_save() -> No
         """
     )
 
-    assert result["afterSaveOrphans"] == {
+    assert result["afterOpenOrphans"] == {
         "granted": ["https://active.example.test/*"],
         "removedCalls": [["https://orphan-a.example.test/*", "https://orphan-b.example.test/*"]],
+    }
+    assert result["afterSaveOrphans"] == {
+        "granted": ["https://active.example.test/*"],
+        "removedCalls": [
+            ["https://orphan-a.example.test/*", "https://orphan-b.example.test/*"],
+            ["https://orphan-c.example.test/*"],
+        ],
     }
     assert result["noSpuriousRemoveOnSave"] is True
     assert result["afterClearAll"] == {
@@ -2258,8 +2512,9 @@ def test_popup_grant_host_cta_placeholder_calm_off_and_message_cleanup() -> None
             };
           }
 
-          // 2. Direct Grant Host Permission CTA: collapsed Settings on load, deny keeps CTA,
-          //    grant enforces busy lock, revokes orphans, hides CTA, and queries live status.
+          // 2. Direct Grant Host Permission CTA: collapsed Settings on load, initial orphan
+          //    reconciled on refreshStatus(), deny keeps CTA, grant enforces busy lock,
+          //    revokes any newly-appearing orphan, hides CTA, and queries live status.
           let permOutcome = false;
           let permGate = null;
           let permRequests = [];
@@ -2290,6 +2545,8 @@ def test_popup_grant_host_cta_placeholder_calm_off_and_message_cleanup() -> None
             msgHidden: hGrant.elements["status-message"].hidden,
             tokenPlaceholder: hGrant.elements["token-input"].placeholder,
             liveCalls: hGrant.getLiveCalls(),
+            grantedAfterOpen: Array.from(hGrant.grantedPerms),
+            removedOnOpen: hGrant.removedPermissionCalls.map((c) => c.slice().sort()),
           };
 
           // 2a. Click Grant Host -> user denies -> Settings stays collapsed, CTA stays visible.
@@ -2308,6 +2565,7 @@ def test_popup_grant_host_cta_placeholder_calm_off_and_message_cleanup() -> None
 
           // 2b. Click Grant Host -> user grants with deferred promise to check busy lock,
           //     duplicate-click suppression, orphan revocation, and live status refresh.
+          hGrant.grantedPerms.add("https://orphan-2.example.test/*");
           permOutcome = true;
           permGate = makeDeferred();
           const grantClickPromise = hGrant.elements["grant-host-btn"].dispatchNoWait("click");
@@ -2438,7 +2696,7 @@ def test_popup_grant_host_cta_placeholder_calm_off_and_message_cleanup() -> None
             "chipState": "off",
             "emptyText": "No active session.",
             "reposHidden": True,
-            "msgHidden": True,
+            "msgHidden": False,
             "msgText": "",
         }
 
@@ -2450,12 +2708,14 @@ def test_popup_grant_host_cta_placeholder_calm_off_and_message_cleanup() -> None
         "grantHostHidden": False,
         "grantHostDisabled": False,
         "refreshDisabled": True,
-        "msgHidden": True,
+        "msgHidden": False,
         "tokenPlaceholder": "Saved — leave blank to keep",
         "liveCalls": 0,
+        "grantedAfterOpen": [],
+        "removedOnOpen": [["https://orphan.example.test/*"]],
     }
     assert result["grantAfterDeny"] == {
-        "events": ["permissions.request"],
+        "events": ["permissions.remove", "permissions.request"],
         "permRequests": [["https://eyes.example.test/*"]],
         "settingsHidden": True,
         "grantHostHidden": False,
@@ -2472,7 +2732,10 @@ def test_popup_grant_host_cta_placeholder_calm_off_and_message_cleanup() -> None
     assert result["grantAfterAllow"] == {
         "permRequestCount": 2,
         "granted": ["https://eyes.example.test/*"],
-        "removedCalls": [["https://orphan.example.test/*"]],
+        "removedCalls": [
+            ["https://orphan.example.test/*"],
+            ["https://orphan-2.example.test/*"],
+        ],
         "settingsHidden": True,
         "grantHostHidden": True,
         "grantHostDisabled": False,
@@ -2498,7 +2761,7 @@ def test_popup_grant_host_cta_placeholder_calm_off_and_message_cleanup() -> None
     assert result["placeholderAfterClear"] == "Paste kill-only token"
 
     assert result["initialMsgCollapsed"] == {
-        "hidden": True,
+        "hidden": False,
         "text": "",
         "tone": None,
     }
@@ -2515,7 +2778,326 @@ def test_popup_grant_host_cta_placeholder_calm_off_and_message_cleanup() -> None
         "repos": ["restarted-repo"],
         "btnText": "Kill Switch",
         "btnDisabled": False,
-        "msgHidden": True,
+        "msgHidden": False,
         "msgText": "",
         "msgTone": None,
+    }
+
+
+def test_popup_unit22_error_honesty_partial_clear_reconciliation_and_focus() -> None:
+    result = _run_node_json(
+        _POPUP_HARNESS_JS
+        + """
+        (async () => {
+          const baseConfig = {
+            initialStorage: {
+              apexEyesOrigin: "https://eyes.example.test",
+              apexEyesKillToken: "fixture-kill-token-value",
+              apexEyesPermissionOrigin: "https://eyes.example.test/*",
+            },
+            initialPermissions: ["https://eyes.example.test/*"],
+          };
+
+          // 1. TIMEOUT_ERROR and INTERNAL_ERROR render honest error states (NOT OFF),
+          //    while NETWORK_ERROR, 502, and 504 remain OFF.
+          const hTimeout = createPopupHarness({
+            ...baseConfig,
+            liveResponse: {
+              ok: false,
+              code: "TIMEOUT_ERROR",
+              error: "Status request timed out.",
+            },
+          });
+          await hTimeout.flush();
+
+          const hInternal = createPopupHarness({
+            ...baseConfig,
+            liveResponse: {
+              ok: false,
+              code: "INTERNAL_ERROR",
+              error: "Failed to read extension configuration.",
+            },
+          });
+          await hInternal.flush();
+
+          // 2. chrome.runtime.lastError on CHECK_DAEMON_STATUS renders Error (NOT OFF),
+          //    and on KILL_FUNNEL maps to Error (NOT Unreachable).
+          const hLastErr = createPopupHarness({
+            ...baseConfig,
+            onSendMessage(payload, cb, { shared, chrome }) {
+              if (payload.type === shared.MSG.CHECK_DAEMON_STATUS) {
+                chrome.runtime.lastError = { message: "Receiving end does not exist." };
+                cb(undefined);
+                chrome.runtime.lastError = null;
+                return true;
+              }
+              if (payload.type === shared.MSG.KILL_FUNNEL) {
+                chrome.runtime.lastError = { message: "Service worker terminated." };
+                cb(undefined);
+                chrome.runtime.lastError = null;
+                return true;
+              }
+              return false;
+            },
+          });
+          await hLastErr.flush();
+          const lastErrLive = {
+            chipLabel: hLastErr.elements["status-chip-label"].textContent,
+            chipState: hLastErr.elements["status-chip"].getAttribute("data-state"),
+            emptyText: hLastErr.elements["repos-empty"].textContent,
+          };
+          await hLastErr.elements["kill-btn"].dispatch("click");
+          await hLastErr.elements["kill-btn"].dispatch("click");
+          await hLastErr.flush();
+          const lastErrKill = {
+            btnText: hLastErr.elements["kill-btn"].textContent,
+            btnState: hLastErr.elements["kill-btn"].getAttribute("data-state"),
+            msg: hLastErr.elements["status-message"].textContent,
+            tone: hLastErr.elements["status-message"].getAttribute("data-tone"),
+          };
+
+          // 3. Empty response from service worker renders Error (NOT OFF).
+          const hEmptyResp = createPopupHarness({
+            ...baseConfig,
+            onSendMessage(payload, cb, { shared }) {
+              if (payload.type === shared.MSG.CHECK_DAEMON_STATUS) {
+                cb(undefined);
+                return true;
+              }
+              return false;
+            },
+          });
+          await hEmptyResp.flush();
+
+          // 4. Clear with failed host-permission revocation reports partial cleanup honestly,
+          //    does NOT retry revocation in refreshStatus, and focuses #origin-input.
+          const hClearSingleFail = createPopupHarness({
+            ...baseConfig,
+            liveResponse: { ok: true, active: true, repos: ["apex-eyes"], status: 200 },
+            onPermRemove: async () => false,
+          });
+          await hClearSingleFail.flush();
+          await hClearSingleFail.elements["clear-btn"].dispatch("click");
+          await hClearSingleFail.flush();
+          const clearSingleFail = {
+            removedCalls: hClearSingleFail.removedPermissionCalls,
+            msg: hClearSingleFail.elements["status-message"].textContent,
+            tone: hClearSingleFail.elements["status-message"].getAttribute("data-tone"),
+            msgHidden: hClearSingleFail.elements["status-message"].hidden,
+            settingsHidden: hClearSingleFail.elements["settings-panel"].hidden,
+            originFocusCalls: hClearSingleFail.elements["origin-input"].focusCalls,
+            activeId: hClearSingleFail.document.activeElement
+              ? hClearSingleFail.document.activeElement.id
+              : null,
+          };
+
+          // 4b. Clear with multiple origins where batch returns false falls back per-origin
+          //     and reports only the origin that failed to revoke.
+          const hClearPartialMulti = createPopupHarness({
+            ...baseConfig,
+            liveResponse: { ok: true, active: true, repos: ["apex-eyes"], status: 200 },
+            onPermRemove: async (req, grantedPerms) => {
+              if (req.origins.length > 1) return false;
+              if (req.origins[0] === "https://eyes.example.test/*") {
+                grantedPerms.delete(req.origins[0]);
+                return true;
+              }
+              return false;
+            },
+          });
+          await hClearPartialMulti.flush();
+          hClearPartialMulti.grantedPerms.add("https://stuck.example.test/*");
+          await hClearPartialMulti.elements["clear-btn"].dispatch("click");
+          await hClearPartialMulti.flush();
+          const clearPartialMulti = {
+            remainingGranted: Array.from(hClearPartialMulti.grantedPerms),
+            msg: hClearPartialMulti.elements["status-message"].textContent,
+            tone: hClearPartialMulti.elements["status-message"].getAttribute("data-tone"),
+            originFocusCalls: hClearPartialMulti.elements["origin-input"].focusCalls,
+            activeId: hClearPartialMulti.document.activeElement
+              ? hClearPartialMulti.document.activeElement.id
+              : null,
+          };
+
+          // 4c. Successful Clear focuses #origin-input and shows ok message.
+          const hClearOk = createPopupHarness({
+            ...baseConfig,
+            liveResponse: { ok: true, active: true, repos: ["apex-eyes"], status: 200 },
+          });
+          await hClearOk.flush();
+          await hClearOk.elements["clear-btn"].dispatch("click");
+          await hClearOk.flush();
+          const clearOk = {
+            msg: hClearOk.elements["status-message"].textContent,
+            tone: hClearOk.elements["status-message"].getAttribute("data-tone"),
+            originFocusCalls: hClearOk.elements["origin-input"].focusCalls,
+            activeId: hClearOk.document.activeElement
+              ? hClearOk.document.activeElement.id
+              : null,
+          };
+
+          // 5. Focus restoration when #grant-host-btn hides:
+          //    5a. Focused #grant-host-btn clicked and granted -> focuses #settings-toggle ONCE.
+          const hGrantFocus = createPopupHarness({
+            initialStorage: baseConfig.initialStorage,
+            initialPermissions: [],
+            liveResponse: { ok: true, active: true, repos: ["apex-eyes"], status: 200 },
+          });
+          await hGrantFocus.flush();
+          hGrantFocus.elements["grant-host-btn"].focus();
+          await hGrantFocus.elements["grant-host-btn"].dispatch("click");
+          await hGrantFocus.flush();
+          const grantFocusClicked = {
+            grantHostHidden: hGrantFocus.elements["grant-host-btn"].hidden,
+            toggleFocusCalls: hGrantFocus.elements["settings-toggle"].focusCalls,
+            activeId: hGrantFocus.document.activeElement
+              ? hGrantFocus.document.activeElement.id
+              : null,
+          };
+
+          //    5b. Native dialog clears focus (activeElement = null) before grant resolves ->
+          //        refreshStatus({ focusToggleOnCollapse: true }) still restores focus ONCE.
+          const hGrantBlurred = createPopupHarness({
+            initialStorage: baseConfig.initialStorage,
+            initialPermissions: [],
+            liveResponse: { ok: true, active: true, repos: ["apex-eyes"], status: 200 },
+            onPermRequest: async (req, grantedPerms) => {
+              hGrantBlurred.document.activeElement = null;
+              for (const o of req.origins || []) grantedPerms.add(o);
+              return true;
+            },
+          });
+          await hGrantBlurred.flush();
+          hGrantBlurred.elements["grant-host-btn"].focus();
+          await hGrantBlurred.elements["grant-host-btn"].dispatch("click");
+          await hGrantBlurred.flush();
+          const grantFocusBlurred = {
+            grantHostHidden: hGrantBlurred.elements["grant-host-btn"].hidden,
+            toggleFocusCalls: hGrantBlurred.elements["settings-toggle"].focusCalls,
+            activeId: hGrantBlurred.document.activeElement
+              ? hGrantBlurred.document.activeElement.id
+              : null,
+          };
+
+          //    5c. #grant-host-btn is focused and hidden by a non-grant live status transition ->
+          //        setGrantHostVisible(false) moves focus to #settings-toggle.
+          let step = 0;
+          const hGrantHideViaLive = createPopupHarness({
+            ...baseConfig,
+            liveResponse: () => {
+              step += 1;
+              if (step === 1) {
+                return { ok: false, code: "PERMISSION_DENIED", error: "Permission missing." };
+              }
+              return { ok: true, active: true, repos: ["apex-eyes"], status: 200 };
+            },
+          });
+          await hGrantHideViaLive.flush();
+          hGrantHideViaLive.elements["grant-host-btn"].focus();
+          // Trigger Clear while grantHostBtn is focused: setGrantHostVisible(false)
+          // restores focus to settingsToggle before Clear focuses originInput.
+          await hGrantHideViaLive.elements["clear-btn"].dispatch("click");
+          await hGrantHideViaLive.flush();
+          // Clear focuses origin-input after hiding grantHostBtn.
+          const clearAfterFocusedGrant = {
+            grantHostHidden: hGrantHideViaLive.elements["grant-host-btn"].hidden,
+            toggleFocusCalls: hGrantHideViaLive.elements["settings-toggle"].focusCalls,
+            activeId: hGrantHideViaLive.document.activeElement
+              ? hGrantHideViaLive.document.activeElement.id
+              : null,
+          };
+
+          process.stdout.write(JSON.stringify({
+            timeoutLive: {
+              chipLabel: hTimeout.elements["status-chip-label"].textContent,
+              chipState: hTimeout.elements["status-chip"].getAttribute("data-state"),
+              emptyText: hTimeout.elements["repos-empty"].textContent,
+            },
+            internalLive: {
+              chipLabel: hInternal.elements["status-chip-label"].textContent,
+              chipState: hInternal.elements["status-chip"].getAttribute("data-state"),
+              emptyText: hInternal.elements["repos-empty"].textContent,
+            },
+            lastErrLive,
+            lastErrKill,
+            emptyRespLive: {
+              chipLabel: hEmptyResp.elements["status-chip-label"].textContent,
+              chipState: hEmptyResp.elements["status-chip"].getAttribute("data-state"),
+              emptyText: hEmptyResp.elements["repos-empty"].textContent,
+            },
+            clearSingleFail,
+            clearPartialMulti,
+            clearOk,
+            grantFocusClicked,
+            grantFocusBlurred,
+            clearAfterFocusedGrant,
+          }));
+        })();
+        """
+    )
+
+    assert result["timeoutLive"] == {
+        "chipLabel": "Timed out",
+        "chipState": "error",
+        "emptyText": "Status request timed out.",
+    }
+    assert result["internalLive"] == {
+        "chipLabel": "Error",
+        "chipState": "error",
+        "emptyText": "Failed to read extension configuration.",
+    }
+    assert result["lastErrLive"] == {
+        "chipLabel": "Error",
+        "chipState": "error",
+        "emptyText": "Receiving end does not exist.",
+    }
+    assert result["lastErrKill"] == {
+        "btnText": "Error",
+        "btnState": "error",
+        "msg": "Service worker terminated.",
+        "tone": "error",
+    }
+    assert result["emptyRespLive"] == {
+        "chipLabel": "Error",
+        "chipState": "error",
+        "emptyText": "Empty response from service worker.",
+    }
+
+    assert result["clearSingleFail"]["removedCalls"] == [["https://eyes.example.test/*"]]
+    assert "could not revoke host permission" in result["clearSingleFail"]["msg"]
+    assert "https://eyes.example.test/*" in result["clearSingleFail"]["msg"]
+    assert result["clearSingleFail"]["tone"] == "error"
+    assert result["clearSingleFail"]["msgHidden"] is False
+    assert result["clearSingleFail"]["settingsHidden"] is False
+    assert result["clearSingleFail"]["originFocusCalls"] == 1
+    assert result["clearSingleFail"]["activeId"] == "origin-input"
+
+    assert result["clearPartialMulti"]["remainingGranted"] == ["https://stuck.example.test/*"]
+    assert "https://stuck.example.test/*" in result["clearPartialMulti"]["msg"]
+    assert "https://eyes.example.test/*" not in result["clearPartialMulti"]["msg"]
+    assert result["clearPartialMulti"]["tone"] == "error"
+    assert result["clearPartialMulti"]["originFocusCalls"] == 1
+    assert result["clearPartialMulti"]["activeId"] == "origin-input"
+
+    assert result["clearOk"] == {
+        "msg": "Cleared stored origin, kill token, and host permission.",
+        "tone": "ok",
+        "originFocusCalls": 1,
+        "activeId": "origin-input",
+    }
+
+    assert result["grantFocusClicked"] == {
+        "grantHostHidden": True,
+        "toggleFocusCalls": 1,
+        "activeId": "settings-toggle",
+    }
+    assert result["grantFocusBlurred"] == {
+        "grantHostHidden": True,
+        "toggleFocusCalls": 1,
+        "activeId": "settings-toggle",
+    }
+    assert result["clearAfterFocusedGrant"] == {
+        "grantHostHidden": True,
+        "toggleFocusCalls": 1,
+        "activeId": "origin-input",
     }

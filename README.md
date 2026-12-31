@@ -87,13 +87,14 @@ All 5 tools are exposed over Streamable HTTP (`POST /mcp`) with read-only, non-d
 
 ---
 
-## Quick Local Verification (Offline, No Root or Tailscale)
+## Quick Local Verification (No Root or Tailscale)
 
 Any engineer can inspect and verify the full codebase locally without `sudo`, `systemd`, or Tailscale:
 
 ```bash
-# Sync the local Python 3.13+ development environment offline
-uv sync --offline --python /usr/bin/python3
+# Sync the local Python 3.13+ development environment
+# (on offline Debian 13 hosts with pre-cached wheels, use: uv sync --offline --python /usr/bin/python3)
+uv sync --frozen
 
 # Run the canonical check gate (ruff check, ruff format --check, mypy, pytest, sensitive-data leak scan)
 bash scripts/check.sh

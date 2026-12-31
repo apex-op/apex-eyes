@@ -37,7 +37,6 @@
     liveStatusErrorShown = false;
     const normalized = typeof text === "string" ? text.trim() : "";
     statusMessage.textContent = normalized;
-    statusMessage.hidden = normalized.length === 0;
     if (normalized.length > 0 && tone) {
       statusMessage.setAttribute("data-tone", tone);
     } else {
@@ -59,9 +58,18 @@
   }
 
   function setGrantHostVisible(visible) {
-    if (grantHostBtn) {
-      grantHostBtn.hidden = !visible;
+    if (!grantHostBtn) {
+      return false;
     }
+    const wasVisible = !grantHostBtn.hidden;
+    const nextHidden = !visible;
+    const wasFocused = document.activeElement === grantHostBtn;
+    grantHostBtn.hidden = nextHidden;
+    if (wasVisible && nextHidden && wasFocused && typeof settingsToggle.focus === "function") {
+      settingsToggle.focus();
+      return true;
+    }
+    return false;
   }
 
   function syncTokenInputState(saved) {
@@ -78,7 +86,7 @@
 
   async function revokeHostPermissions({ keepPattern = null, fallbackPatterns = [] } = {}) {
     if (!chrome.permissions || typeof chrome.permissions.remove !== "function") {
-      return;
+      return { ok: true, removed: [], failed: [] };
     }
     const candidates = new Set();
     let enumerated = false;
@@ -114,20 +122,38 @@
 
     const toRemove = Array.from(candidates);
     if (toRemove.length === 0) {
-      return;
+      return { ok: true, removed: [], failed: [] };
     }
 
     try {
-      await chrome.permissions.remove({ origins: toRemove });
+      const removedAll = Boolean(await chrome.permissions.remove({ origins: toRemove }));
+      if (removedAll) {
+        return { ok: true, removed: toRemove, failed: [] };
+      }
     } catch (_err) {
-      for (let i = 0; i < toRemove.length; i += 1) {
-        try {
-          await chrome.permissions.remove({ origins: [toRemove[i]] });
-        } catch (_singleErr) {
-          // Ignore individual origins that were already revoked or non-removable.
+      // Fall through to per-origin revocation if multiple origins were requested.
+    }
+
+    if (toRemove.length === 1) {
+      return { ok: false, removed: [], failed: toRemove };
+    }
+
+    const removed = [];
+    const failed = [];
+    for (let i = 0; i < toRemove.length; i += 1) {
+      const origin = toRemove[i];
+      try {
+        const removedOne = Boolean(await chrome.permissions.remove({ origins: [origin] }));
+        if (removedOne) {
+          removed.push(origin);
+        } else {
+          failed.push(origin);
         }
+      } catch (_singleErr) {
+        failed.push(origin);
       }
     }
+    return { ok: failed.length === 0, removed, failed };
   }
 
   function setStatusChip(label, state) {
@@ -177,12 +203,18 @@
         if (lastErr) {
           resolve({
             ok: false,
-            code: shared.KILL_ERROR_CODES.NETWORK_ERROR,
+            code: shared.KILL_ERROR_CODES.INTERNAL_ERROR,
             error: lastErr.message || "Service worker unavailable.",
           });
           return;
         }
-        resolve(response || { ok: false, error: "Empty response from service worker." });
+        resolve(
+          response || {
+            ok: false,
+            code: shared.KILL_ERROR_CODES.INTERNAL_ERROR,
+            error: "Empty response from service worker.",
+          }
+        );
       });
     });
   }
@@ -237,7 +269,7 @@
       }
       live = {
         ok: false,
-        code: shared.KILL_ERROR_CODES.NETWORK_ERROR,
+        code: shared.KILL_ERROR_CODES.INTERNAL_ERROR,
         error: "Could not communicate with extension service worker.",
       };
     } finally {
@@ -298,6 +330,20 @@
       return;
     }
 
+    if (code === shared.KILL_ERROR_CODES.TIMEOUT_ERROR) {
+      setGrantHostVisible(false);
+      setStatusChip("Timed out", "error");
+      renderRepos([], (live && live.error) || "Status request timed out.");
+      return;
+    }
+
+    if (code === shared.KILL_ERROR_CODES.INTERNAL_ERROR) {
+      setGrantHostVisible(false);
+      setStatusChip("Error", "error");
+      renderRepos([], (live && live.error) || "Extension internal error.");
+      return;
+    }
+
     if (code === shared.KILL_ERROR_CODES.NOT_CONFIGURED) {
       isReadyForLiveCheck = false;
       refreshBtn.disabled = true;
@@ -323,7 +369,11 @@
     renderRepos([], (live && live.error) || "Unable to query daemon status.");
   }
 
-  async function refreshStatus({ preserveSettingsState = false, focusToggleOnCollapse = false } = {}) {
+  async function refreshStatus({
+    preserveSettingsState = false,
+    focusToggleOnCollapse = false,
+    reconcilePermissions = true,
+  } = {}) {
     const reqSeq = ++statusRequestSeq;
     let status;
     try {
@@ -332,7 +382,11 @@
       if (reqSeq !== statusRequestSeq) {
         return;
       }
-      status = { ok: false, error: "Service worker unavailable." };
+      status = {
+        ok: false,
+        code: shared.KILL_ERROR_CODES.INTERNAL_ERROR,
+        error: "Service worker unavailable.",
+      };
     }
     if (reqSeq !== statusRequestSeq) {
       return;
@@ -359,18 +413,33 @@
 
     syncTokenInputState(hasStoredToken);
 
+    const grantWasVisible = Boolean(grantHostBtn && !grantHostBtn.hidden);
+    let focusedSettingsToggle = false;
+    function focusSettingsToggleOnce() {
+      if (!focusedSettingsToggle && typeof settingsToggle.focus === "function") {
+        focusedSettingsToggle = true;
+        settingsToggle.focus();
+      }
+    }
+
+    let shouldCheckLive = false;
     if (status.configured && status.hasPermission) {
       isReadyForLiveCheck = true;
       refreshBtn.disabled = false;
-      setGrantHostVisible(false);
+      if (setGrantHostVisible(false)) {
+        focusedSettingsToggle = true;
+      }
       if (!preserveSettingsState) {
         const wasOpen = !settingsPanel.hidden;
         setSettingsExpanded(false);
-        if (wasOpen && focusToggleOnCollapse && typeof settingsToggle.focus === "function") {
-          settingsToggle.focus();
+        if (wasOpen && focusToggleOnCollapse) {
+          focusSettingsToggleOnce();
         }
       }
-      await refreshLiveStatus();
+      if (grantWasVisible && focusToggleOnCollapse) {
+        focusSettingsToggleOnce();
+      }
+      shouldCheckLive = true;
     } else if (status.configured && !status.hasPermission) {
       isReadyForLiveCheck = false;
       refreshBtn.disabled = true;
@@ -382,21 +451,37 @@
       if (!preserveSettingsState) {
         const wasOpen = !settingsPanel.hidden;
         setSettingsExpanded(false);
-        if (wasOpen && focusToggleOnCollapse && typeof settingsToggle.focus === "function") {
-          settingsToggle.focus();
+        if (wasOpen && focusToggleOnCollapse) {
+          focusSettingsToggleOnce();
         }
       }
       renderRepos([], "Credentials saved. Grant host permission to check live status.");
     } else {
       isReadyForLiveCheck = false;
       refreshBtn.disabled = true;
-      setGrantHostVisible(false);
+      if (setGrantHostVisible(false)) {
+        focusedSettingsToggle = true;
+      }
       if (liveStatusErrorShown) {
         setMessage("", "");
       }
       setStatusChip("Not configured", "setup");
       setSettingsExpanded(true);
       renderRepos([], "Configure origin and kill token to check live status.");
+    }
+
+    if (reconcilePermissions) {
+      await revokeHostPermissions({
+        keepPattern: storedPermissionPattern,
+        fallbackPatterns: [],
+      });
+      if (reqSeq !== statusRequestSeq) {
+        return;
+      }
+    }
+
+    if (shouldCheckLive) {
+      await refreshLiveStatus();
     }
   }
 
@@ -609,13 +694,28 @@
       syncTokenInputState(false);
       killController.resetToIdle();
 
-      await revokeHostPermissions({
+      const revokeResult = await revokeHostPermissions({
         keepPattern: null,
         fallbackPatterns,
       });
 
-      await refreshStatus();
-      setMessage("Cleared stored origin, kill token, and host permission.", "ok");
+      await refreshStatus({ reconcilePermissions: false });
+      if (revokeResult && revokeResult.ok === false) {
+        const failedList = Array.isArray(revokeResult.failed)
+          ? revokeResult.failed.join(", ")
+          : "";
+        setMessage(
+          failedList
+            ? `Cleared stored origin and kill token, but could not revoke host permission (${failedList}). Revoke it in brave://extensions.`
+            : "Cleared stored origin and kill token, but could not revoke host permission. Revoke it in brave://extensions.",
+          "error"
+        );
+      } else {
+        setMessage("Cleared stored origin, kill token, and host permission.", "ok");
+      }
+      if (originInput && typeof originInput.focus === "function") {
+        originInput.focus();
+      }
     } finally {
       setConfigMutationBusy(false);
     }

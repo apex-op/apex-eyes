@@ -9,6 +9,7 @@ import pwd
 import shutil
 import stat
 import subprocess
+import sys
 import tomllib
 from collections.abc import Sequence
 from pathlib import Path
@@ -2294,3 +2295,92 @@ def test_install_sh_swap_and_verify_and_cleanup_artifacts(tmp_path: Path) -> Non
     assert "failed to swap staged runtime" in res6.stderr
     assert (install6 / "VERSION").read_text(encoding="utf-8") == "v1-safe"
     assert sorted(p.name for p in case6.iterdir()) == ["apex-eyes"]
+
+
+# ---------------------------------------------------------------------------
+# 9. UNIT-22 Public-Repo Verification & Leak-Scan Hardening Tests
+# ---------------------------------------------------------------------------
+
+
+def test_check_sh_run_leak_scan_patterns_and_docs_portability(tmp_path: Path) -> None:
+    check_sh = REPO_ROOT / "scripts/check.sh"
+    check_text = check_sh.read_text(encoding="utf-8")
+    assert "uv run --offline --frozen python" in check_text
+    assert "/usr/bin/python3" not in check_text
+
+    readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "uv sync --frozen" in readme_text
+    assert "uv sync --offline --python /usr/bin/python3" in readme_text
+
+    def run_scan_in(repo_dir: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(  # noqa: S603
+            [
+                "/usr/bin/bash",
+                "-c",
+                f'set -euo pipefail; source "{check_sh}"; cd "$1"; run_leak_scan "$2"',
+                "bash",
+                str(repo_dir),
+                sys.executable,
+            ],
+            env=_git_env(),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # 1. Clean repo passes (including loopback IPv4, placeholders, and bare ULA prefix mention).
+    clean_repo = tmp_path / "clean-repo"
+    clean_repo.mkdir()
+    _run_git(clean_repo, "init", "-b", "main")
+    ula_prefix_only = "fd7a:" + "115c:" + "a1e0:"
+    (clean_repo / "notes.md").write_text(
+        f"Loopback 127.0.0.1 and 0.0.0.0 only.\n"
+        f"Host placeholder: <APEX_MINI_TS_FQDN>\n"
+        f"Prefix note without address suffix: `{ula_prefix_only}`\n",
+        encoding="utf-8",
+    )
+    _run_git(clean_repo, "add", "notes.md")
+    clean_res = run_scan_in(clean_repo)
+    assert clean_res.returncode == 0, clean_res.stderr
+    assert "Sensitive-data leak scan passed." in clean_res.stdout
+
+    # 2. Each disallowed pattern fails the scan (constructed programmatically so this test file
+    #    never contains a literal match itself).
+    leak_cases = [
+        (
+            "hyphenated-sk-key",
+            "TOKEN=" + "sk" + "-proj-" + "AbCdEfGhIjKlMnOpQrStUvWx_1234\n",
+            "disallowed secret/token literal",
+        ),
+        (
+            "pgp-private-key-block",
+            "-----" + "BEGIN PGP PRIVATE KEY BLOCK" + "-----\n",
+            "disallowed PEM/PGP private key header",
+        ),
+        (
+            "pem-private-key",
+            "-----" + "BEGIN PRIVATE KEY" + "-----\n",
+            "disallowed PEM/PGP private key header",
+        ),
+        (
+            "tailscale-ipv6-ula-lower",
+            "addr = " + "fd7a:" + "115c:" + "a1e0:" + ":1\n",
+            "disallowed Tailscale IPv6 ULA literal",
+        ),
+        (
+            "tailscale-ipv6-ula-upper",
+            "addr = [" + "FD7A:" + "115C:" + "A1E0:" + "ab12::34]:443\n",
+            "disallowed Tailscale IPv6 ULA literal",
+        ),
+    ]
+    for case_name, content, expected_msg in leak_cases:
+        leak_repo = tmp_path / f"leak-{case_name}"
+        leak_repo.mkdir()
+        _run_git(leak_repo, "init", "-b", "main")
+        (leak_repo / "sample.txt").write_text(content, encoding="utf-8")
+        _run_git(leak_repo, "add", "sample.txt")
+        res = run_scan_in(leak_repo)
+        assert res.returncode != 0, f"Expected leak scan failure for {case_name}"
+        assert expected_msg in res.stderr, (
+            f"Expected {expected_msg!r} in stderr for {case_name}, got: {res.stderr!r}"
+        )

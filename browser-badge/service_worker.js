@@ -29,7 +29,16 @@
   }
 
   async function resolveAuthorizedConfig({ storage, permissions }) {
-    const stored = await storage.get([shared.STORAGE_KEYS.ORIGIN, shared.STORAGE_KEYS.KILL_TOKEN]);
+    let stored;
+    try {
+      stored = await storage.get([shared.STORAGE_KEYS.ORIGIN, shared.STORAGE_KEYS.KILL_TOKEN]);
+    } catch (_err) {
+      return {
+        ok: false,
+        code: shared.KILL_ERROR_CODES.INTERNAL_ERROR,
+        error: "Failed to read extension configuration.",
+      };
+    }
     const originCheck = shared.validateOrigin(stored ? stored[shared.STORAGE_KEYS.ORIGIN] : "");
     const tokenCheck = shared.validateKillToken(
       stored ? stored[shared.STORAGE_KEYS.KILL_TOKEN] : ""
@@ -50,7 +59,11 @@
           await permissions.contains({ origins: [originCheck.permissionPattern] })
         );
       } catch (_err) {
-        hasPermission = false;
+        return {
+          ok: false,
+          code: shared.KILL_ERROR_CODES.INTERNAL_ERROR,
+          error: "Failed to check host permission.",
+        };
       }
     }
 
@@ -70,7 +83,16 @@
   }
 
   async function handleGetStatus({ storage, permissions }) {
-    const stored = await storage.get([shared.STORAGE_KEYS.ORIGIN, shared.STORAGE_KEYS.KILL_TOKEN]);
+    let stored;
+    try {
+      stored = await storage.get([shared.STORAGE_KEYS.ORIGIN, shared.STORAGE_KEYS.KILL_TOKEN]);
+    } catch (_err) {
+      return {
+        ok: false,
+        code: shared.KILL_ERROR_CODES.INTERNAL_ERROR,
+        error: "Failed to read extension configuration.",
+      };
+    }
     const originCheck = shared.validateOrigin(stored ? stored[shared.STORAGE_KEYS.ORIGIN] : "");
     const tokenCheck = shared.validateKillToken(
       stored ? stored[shared.STORAGE_KEYS.KILL_TOKEN] : ""
@@ -82,7 +104,11 @@
           await permissions.contains({ origins: [originCheck.permissionPattern] })
         );
       } catch (_err) {
-        hasPermission = false;
+        return {
+          ok: false,
+          code: shared.KILL_ERROR_CODES.INTERNAL_ERROR,
+          error: "Failed to check host permission.",
+        };
       }
     }
     return {
@@ -93,6 +119,83 @@
       hasToken: tokenCheck.ok,
       hasPermission,
     };
+  }
+
+  async function reconcileOrphanHostPermissions({ storage, permissions }) {
+    if (
+      !permissions ||
+      typeof permissions.getAll !== "function" ||
+      typeof permissions.remove !== "function"
+    ) {
+      return { ok: true, removed: [], failed: [] };
+    }
+
+    let stored;
+    try {
+      stored = await storage.get([shared.STORAGE_KEYS.ORIGIN]);
+    } catch (_err) {
+      return { ok: false, removed: [], failed: [] };
+    }
+
+    const originCheck = shared.validateOrigin(stored ? stored[shared.STORAGE_KEYS.ORIGIN] : "");
+    const keepPattern = originCheck.ok ? originCheck.permissionPattern : null;
+
+    let current;
+    try {
+      current = await permissions.getAll();
+    } catch (_err) {
+      return { ok: false, removed: [], failed: [] };
+    }
+
+    if (!current || !Array.isArray(current.origins)) {
+      return { ok: false, removed: [], failed: [] };
+    }
+
+    const candidates = new Set();
+    for (let i = 0; i < current.origins.length; i += 1) {
+      const origin = current.origins[i];
+      if (typeof origin === "string" && origin.length > 0) {
+        candidates.add(origin);
+      }
+    }
+    if (keepPattern) {
+      candidates.delete(keepPattern);
+    }
+
+    const toRemove = Array.from(candidates);
+    if (toRemove.length === 0) {
+      return { ok: true, removed: [], failed: [] };
+    }
+
+    try {
+      const removedAll = Boolean(await permissions.remove({ origins: toRemove }));
+      if (removedAll) {
+        return { ok: true, removed: toRemove, failed: [] };
+      }
+    } catch (_err) {
+      // Fall through to per-origin revocation if multiple origins were requested.
+    }
+
+    if (toRemove.length === 1) {
+      return { ok: false, removed: [], failed: toRemove };
+    }
+
+    const removed = [];
+    const failed = [];
+    for (let i = 0; i < toRemove.length; i += 1) {
+      const origin = toRemove[i];
+      try {
+        const removedOne = Boolean(await permissions.remove({ origins: [origin] }));
+        if (removedOne) {
+          removed.push(origin);
+        } else {
+          failed.push(origin);
+        }
+      } catch (_singleErr) {
+        failed.push(origin);
+      }
+    }
+    return { ok: failed.length === 0, removed, failed };
   }
 
   async function handleLiveStatusRequest({ storage, permissions, fetchImpl, timeoutMs }) {
@@ -183,7 +286,7 @@
       if (err && err.name === "AbortError") {
         return {
           ok: false,
-          code: shared.KILL_ERROR_CODES.NETWORK_ERROR,
+          code: shared.KILL_ERROR_CODES.TIMEOUT_ERROR,
           error: "Status request timed out.",
         };
       }
@@ -265,7 +368,7 @@
       if (err && err.name === "AbortError") {
         return {
           ok: false,
-          code: shared.KILL_ERROR_CODES.NETWORK_ERROR,
+          code: shared.KILL_ERROR_CODES.TIMEOUT_ERROR,
           error: "Shutdown request timed out.",
         };
       }
@@ -283,6 +386,7 @@
     isExtensionPageSender,
     isAuthorizedSender,
     handleGetStatus,
+    reconcileOrphanHostPermissions,
     handleLiveStatusRequest,
     handleKillRequest,
   });
@@ -323,7 +427,7 @@
           .catch(() => {
             sendResponse({
               ok: false,
-              code: shared.KILL_ERROR_CODES.NETWORK_ERROR,
+              code: shared.KILL_ERROR_CODES.INTERNAL_ERROR,
               error: "Failed to read extension configuration.",
             });
           });
@@ -341,7 +445,7 @@
           .catch(() => {
             sendResponse({
               ok: false,
-              code: shared.KILL_ERROR_CODES.NETWORK_ERROR,
+              code: shared.KILL_ERROR_CODES.INTERNAL_ERROR,
               error: "Unexpected failure querying daemon status.",
             });
           });
@@ -359,7 +463,7 @@
           .catch(() => {
             sendResponse({
               ok: false,
-              code: shared.KILL_ERROR_CODES.NETWORK_ERROR,
+              code: shared.KILL_ERROR_CODES.INTERNAL_ERROR,
               error: "Unexpected failure sending shutdown request.",
             });
           });
@@ -367,6 +471,22 @@
       }
 
       return false;
+    });
+  }
+
+  if (
+    typeof chrome !== "undefined" &&
+    chrome.permissions &&
+    chrome.permissions.onAdded &&
+    typeof chrome.permissions.onAdded.addListener === "function"
+  ) {
+    chrome.permissions.onAdded.addListener(() => {
+      reconcileOrphanHostPermissions({
+        storage: chrome.storage.local,
+        permissions: chrome.permissions,
+      }).catch(() => {
+        // Best-effort reactive orphan cleanup; popup also reconciles on open.
+      });
     });
   }
 })(typeof globalThis !== "undefined" ? globalThis : self);

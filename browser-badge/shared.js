@@ -32,6 +32,8 @@
     AUTH_ERROR: "AUTH_ERROR",
     HTTP_ERROR: "HTTP_ERROR",
     NETWORK_ERROR: "NETWORK_ERROR",
+    TIMEOUT_ERROR: "TIMEOUT_ERROR",
+    INTERNAL_ERROR: "INTERNAL_ERROR",
     UNAUTHORIZED_SENDER: "UNAUTHORIZED_SENDER",
   });
 
@@ -165,6 +167,16 @@
           label: "Unreachable",
           detail: detail || "Could not reach configured apex-eyes origin.",
         };
+      case KILL_ERROR_CODES.TIMEOUT_ERROR:
+        return {
+          label: "Timed out",
+          detail: detail || "Request to apex-eyes timed out.",
+        };
+      case KILL_ERROR_CODES.INTERNAL_ERROR:
+        return {
+          label: "Error",
+          detail: detail || "Extension internal error while contacting apex-eyes.",
+        };
       default:
         return {
           label: "Error",
@@ -284,7 +296,7 @@
         }
         response = {
           ok: false,
-          code: KILL_ERROR_CODES.NETWORK_ERROR,
+          code: KILL_ERROR_CODES.INTERNAL_ERROR,
           error: "Could not communicate with extension service worker.",
         };
       }
