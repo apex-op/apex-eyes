@@ -185,7 +185,30 @@ def test_static_security_invariants_and_apex_slate_theme() -> None:
     ):
         assert token in popup_html, f"Expected Apex Slate token/element {token!r} in popup.html"
 
-    # Accessibility & zero-flash initial state invariants (UNIT-11).
+    # Accessibility, zero-flash initial state (UNIT-11), and unified card layout (UNIT-17).
+    assert len(re.findall(r"<section\b", popup_html)) == 2
+    assert "origin-caption" not in popup_html
+    assert "originCaption" not in (BADGE_DIR / "popup.js").read_text(encoding="utf-8")
+    assert "kill-row" not in popup_html
+    assert "min-height: 16px" not in popup_html
+    assert "@font-face" not in popup_html
+    assert "<link" not in popup_html.lower()
+
+    for layout_token in (
+        "--card-border: 1px;",
+        "--card-pad: 14px;",
+        "--card-inset: calc(var(--card-border) + var(--card-pad));",
+        "padding: 0 var(--card-inset) 12px;",
+        "border: var(--card-border) solid var(--border-subtle);",
+        "padding: var(--card-pad);",
+        ".kill-footer {",
+        "border-top: 1px solid var(--border-subtle);",
+        ".message[hidden],",
+        ".message:empty,",
+        ".btn-grant-host[hidden]",
+    ):
+        assert layout_token in popup_html, f"Expected layout token {layout_token!r} in popup.html"
+
     status_chip_match = re.search(r'<span\b[^>]*\bid="status-chip"[^>]*>', popup_html)
     assert status_chip_match is not None, "#status-chip element missing from popup.html"
     status_chip_tag = status_chip_match.group(0)
@@ -193,6 +216,14 @@ def test_static_security_invariants_and_apex_slate_theme() -> None:
     assert 'aria-live="polite"' in status_chip_tag
     assert 'aria-atomic="true"' in status_chip_tag
     assert '<span class="status-dot" aria-hidden="true"></span>' in popup_html
+
+    grant_host_match = re.search(r'<button\b[^>]*\bid="grant-host-btn"[^>]*>', popup_html)
+    assert grant_host_match is not None, "#grant-host-btn element missing from popup.html"
+    assert re.search(r"\bhidden\b", grant_host_match.group(0)) is not None
+
+    status_message_match = re.search(r'<p\b[^>]*\bid="status-message"[^>]*>', popup_html)
+    assert status_message_match is not None, "#status-message element missing from popup.html"
+    assert re.search(r"\bhidden\b", status_message_match.group(0)) is not None
 
     settings_panel_match = re.search(r'<section\b[^>]*\bid="settings-panel"[^>]*>', popup_html)
     assert settings_panel_match is not None, "#settings-panel element missing from popup.html"
@@ -702,6 +733,7 @@ function makeEl(id, tag = "div") {
     tagName: tag.toUpperCase(),
     className: "",
     value: "",
+    placeholder: "",
     textContent: "",
     disabled: false,
     hidden: false,
@@ -780,15 +812,18 @@ function createPopupHarness({
     "refresh-btn": makeEl("refresh-btn", "button"),
     "status-chip": makeEl("status-chip", "span"),
     "status-chip-label": makeEl("status-chip-label", "span"),
-    "origin-caption": makeEl("origin-caption", "p"),
     "repos-list": makeEl("repos-list", "div"),
     "repos-empty": makeEl("repos-empty", "p"),
+    "grant-host-btn": makeEl("grant-host-btn", "button"),
     "status-message": makeEl("status-message", "p"),
     "kill-btn": makeEl("kill-btn", "button"),
   };
   // Match popup.html initial DOM state.
   elements["settings-panel"].hidden = true;
   elements["settings-toggle"].setAttribute("aria-expanded", "false");
+  elements["grant-host-btn"].hidden = true;
+  elements["status-message"].hidden = true;
+  elements["token-input"].placeholder = "Paste kill-only token";
   const docListeners = {};
 
   const sandbox = {
@@ -1805,7 +1840,9 @@ def test_popup_accessibility_escape_focus_and_storage_failure_guards() -> None:
           const escConfirmingPrevented = hEsc.dispatchKeydown("Escape");
           const escAfterBtnText = hEsc.elements["kill-btn"].textContent;
 
-          // 2. Focus restoration on Save collapse vs NOT called when permission denied keeps open.
+          // 2. Focus restoration on Save collapse (both granted and permission-denied since
+          //    credentials were saved and inline Grant Host CTA takes over) vs NOT called
+          //    when validation error keeps Settings open.
           const hFocusOk = createPopupHarness({
             liveResponse: { ok: true, active: true, repos: ["apex-eyes"], status: 200 },
           });
@@ -1817,6 +1854,7 @@ def test_popup_accessibility_escape_focus_and_storage_failure_guards() -> None:
           const focusOnCollapse = {
             settingsHidden: hFocusOk.elements["settings-panel"].hidden,
             focusCalls: hFocusOk.elements["settings-toggle"].focusCalls,
+            grantHostHidden: hFocusOk.elements["grant-host-btn"].hidden,
           };
 
           const hFocusDenied = createPopupHarness({
@@ -1830,6 +1868,23 @@ def test_popup_accessibility_escape_focus_and_storage_failure_guards() -> None:
           const focusOnDeny = {
             settingsHidden: hFocusDenied.elements["settings-panel"].hidden,
             focusCalls: hFocusDenied.elements["settings-toggle"].focusCalls,
+            grantHostHidden: hFocusDenied.elements["grant-host-btn"].hidden,
+          };
+
+          const hFocusValidationErr = createPopupHarness({});
+          await hFocusValidationErr.flush();
+          hFocusValidationErr.elements["origin-input"].value = "http://remote.example.test";
+          hFocusValidationErr.elements["token-input"].value = "fixture-kill-token-value";
+          await hFocusValidationErr.elements["config-form"].dispatch("submit", {
+            preventDefault() {},
+          });
+          await hFocusValidationErr.flush();
+          const focusOnValidationErr = {
+            settingsHidden: hFocusValidationErr.elements["settings-panel"].hidden,
+            focusCalls: hFocusValidationErr.elements["settings-toggle"].focusCalls,
+            grantHostHidden: hFocusValidationErr.elements["grant-host-btn"].hidden,
+            msgHidden: hFocusValidationErr.elements["status-message"].hidden,
+            tone: hFocusValidationErr.elements["status-message"].getAttribute("data-tone"),
           };
 
           // 3. Overlapping Save / Clear clicks while in flight: second click ignored,
@@ -1927,6 +1982,7 @@ def test_popup_accessibility_escape_focus_and_storage_failure_guards() -> None:
             escAfterBtnText,
             focusOnCollapse,
             focusOnDeny,
+            focusOnValidationErr,
             duringFlight,
             afterFlight,
             storageSetFail,
@@ -1940,8 +1996,23 @@ def test_popup_accessibility_escape_focus_and_storage_failure_guards() -> None:
     assert result["escConfirmingPrevented"] is True
     assert result["escAfterBtnText"] == "Kill Switch"
 
-    assert result["focusOnCollapse"] == {"settingsHidden": True, "focusCalls": 1}
-    assert result["focusOnDeny"] == {"settingsHidden": False, "focusCalls": 0}
+    assert result["focusOnCollapse"] == {
+        "settingsHidden": True,
+        "focusCalls": 1,
+        "grantHostHidden": True,
+    }
+    assert result["focusOnDeny"] == {
+        "settingsHidden": True,
+        "focusCalls": 1,
+        "grantHostHidden": False,
+    }
+    assert result["focusOnValidationErr"] == {
+        "settingsHidden": False,
+        "focusCalls": 0,
+        "grantHostHidden": True,
+        "msgHidden": False,
+        "tone": "error",
+    }
 
     assert result["duringFlight"] == {"saveDisabled": True, "clearDisabled": True}
     assert result["afterFlight"] == {
@@ -2058,7 +2129,7 @@ def test_popup_revoke_host_permissions_skips_remove_when_getall_enumerates_empty
 
           // 1. Save switching origins when getAll() returns { origins: [] } (new origin denied):
           //    must not invoke permissions.remove for the previously stored ungranted origin,
-          //    must keep Settings open, and must not focus settings-toggle.
+          //    must collapse Settings, restore focus to settings-toggle, and show grant-host-btn.
           const hSaveSwitchEmpty = createPopupHarness({
             initialStorage: ungrantedInitial,
             initialPermissions: [],
@@ -2066,6 +2137,7 @@ def test_popup_revoke_host_permissions_skips_remove_when_getall_enumerates_empty
             onPermGetAll: async () => ({ origins: [] }),
           });
           await hSaveSwitchEmpty.flush();
+          await hSaveSwitchEmpty.elements["settings-toggle"].dispatch("click");
           hSaveSwitchEmpty.elements["origin-input"].value = "https://new.example.test";
           await hSaveSwitchEmpty.elements["config-form"].dispatch("submit", {
             preventDefault() {},
@@ -2114,6 +2186,7 @@ def test_popup_revoke_host_permissions_skips_remove_when_getall_enumerates_empty
               removedCalls: hSaveSwitchEmpty.removedPermissionCalls,
               settingsHidden: hSaveSwitchEmpty.elements["settings-panel"].hidden,
               focusCalls: hSaveSwitchEmpty.elements["settings-toggle"].focusCalls,
+              grantHostHidden: hSaveSwitchEmpty.elements["grant-host-btn"].hidden,
             },
             saveSwitchGranted: {
               removedCalls: hSaveSwitchGranted.removedPermissionCalls,
@@ -2133,8 +2206,9 @@ def test_popup_revoke_host_permissions_skips_remove_when_getall_enumerates_empty
 
     assert result["saveSwitchEmpty"] == {
         "removedCalls": [],
-        "settingsHidden": False,
-        "focusCalls": 0,
+        "settingsHidden": True,
+        "focusCalls": 1,
+        "grantHostHidden": False,
     }
     assert result["saveSwitchGranted"] == {
         "removedCalls": [],
@@ -2146,4 +2220,302 @@ def test_popup_revoke_host_permissions_skips_remove_when_getall_enumerates_empty
     }
     assert result["clearFallback"] == {
         "removedCalls": [["https://ungranted-old.example.test/*"]],
+    }
+
+
+def test_popup_grant_host_cta_placeholder_calm_off_and_message_cleanup() -> None:
+    result = _run_node_json(
+        _POPUP_HARNESS_JS
+        + """
+        (async () => {
+          const baseConfig = {
+            initialStorage: {
+              apexEyesOrigin: "https://eyes.example.test",
+              apexEyesKillToken: "fixture-kill-token-value",
+              apexEyesPermissionOrigin: "https://eyes.example.test/*",
+            },
+            initialPermissions: ["https://eyes.example.test/*"],
+          };
+
+          // 1. Calm "No active session." copy across every OFF path.
+          const offCases = [
+            { key: "inactive", resp: { ok: true, active: false, repos: [], status: 200 } },
+            { key: "netErr", resp: { ok: false, code: "NETWORK_ERROR", error: "Unreachable" } },
+            { key: "http502", resp: { ok: false, code: "HTTP_ERROR", status: 502, error: "502" } },
+            { key: "http504", resp: { ok: false, code: "HTTP_ERROR", status: 504, error: "504" } },
+          ];
+          const offCopy = {};
+          for (const item of offCases) {
+            const h = createPopupHarness({ ...baseConfig, liveResponse: item.resp });
+            await h.flush();
+            offCopy[item.key] = {
+              chipLabel: h.elements["status-chip-label"].textContent,
+              chipState: h.elements["status-chip"].getAttribute("data-state"),
+              emptyText: h.elements["repos-empty"].textContent,
+              reposHidden: h.elements["repos-list"].hidden,
+              msgHidden: h.elements["status-message"].hidden,
+              msgText: h.elements["status-message"].textContent,
+            };
+          }
+
+          // 2. Direct Grant Host Permission CTA: collapsed Settings on load, deny keeps CTA,
+          //    grant enforces busy lock, revokes orphans, hides CTA, and queries live status.
+          let permOutcome = false;
+          let permGate = null;
+          let permRequests = [];
+          const hGrant = createPopupHarness({
+            initialStorage: baseConfig.initialStorage,
+            initialPermissions: ["https://orphan.example.test/*"],
+            liveResponse: { ok: true, active: true, repos: ["apex-eyes"], status: 200 },
+            onPermRequest: async (req, grantedPerms) => {
+              permRequests.push(Array.from(req.origins || []));
+              if (permGate) {
+                await permGate.promise;
+              }
+              if (permOutcome) {
+                for (const o of req.origins || []) grantedPerms.add(o);
+              }
+              return permOutcome;
+            },
+          });
+          await hGrant.flush();
+          const grantInitial = {
+            settingsHidden: hGrant.elements["settings-panel"].hidden,
+            ariaExpanded: hGrant.elements["settings-toggle"].getAttribute("aria-expanded"),
+            chipLabel: hGrant.elements["status-chip-label"].textContent,
+            chipState: hGrant.elements["status-chip"].getAttribute("data-state"),
+            grantHostHidden: hGrant.elements["grant-host-btn"].hidden,
+            grantHostDisabled: hGrant.elements["grant-host-btn"].disabled,
+            refreshDisabled: hGrant.elements["refresh-btn"].disabled,
+            msgHidden: hGrant.elements["status-message"].hidden,
+            tokenPlaceholder: hGrant.elements["token-input"].placeholder,
+            liveCalls: hGrant.getLiveCalls(),
+          };
+
+          // 2a. Click Grant Host -> user denies -> Settings stays collapsed, CTA stays visible.
+          await hGrant.elements["grant-host-btn"].dispatch("click");
+          await hGrant.flush();
+          const grantAfterDeny = {
+            events: hGrant.events.slice(),
+            permRequests: permRequests.slice(),
+            settingsHidden: hGrant.elements["settings-panel"].hidden,
+            grantHostHidden: hGrant.elements["grant-host-btn"].hidden,
+            grantHostDisabled: hGrant.elements["grant-host-btn"].disabled,
+            msg: hGrant.elements["status-message"].textContent,
+            msgHidden: hGrant.elements["status-message"].hidden,
+            tone: hGrant.elements["status-message"].getAttribute("data-tone"),
+          };
+
+          // 2b. Click Grant Host -> user grants with deferred promise to check busy lock,
+          //     duplicate-click suppression, orphan revocation, and live status refresh.
+          permOutcome = true;
+          permGate = makeDeferred();
+          const grantClickPromise = hGrant.elements["grant-host-btn"].dispatchNoWait("click");
+          await hGrant.flush();
+          const grantDuringFlight = {
+            grantHostDisabled: hGrant.elements["grant-host-btn"].disabled,
+            saveDisabled: hGrant.elements["save-btn"].disabled,
+            clearDisabled: hGrant.elements["clear-btn"].disabled,
+          };
+          // Concurrent second click while request is in flight must be ignored.
+          await hGrant.elements["grant-host-btn"].dispatch("click");
+          permGate.resolve();
+          await grantClickPromise;
+          await hGrant.flush();
+          const grantAfterAllow = {
+            permRequestCount: permRequests.length,
+            granted: Array.from(hGrant.grantedPerms).sort(),
+            removedCalls: hGrant.removedPermissionCalls.map((c) => c.slice().sort()),
+            settingsHidden: hGrant.elements["settings-panel"].hidden,
+            grantHostHidden: hGrant.elements["grant-host-btn"].hidden,
+            grantHostDisabled: hGrant.elements["grant-host-btn"].disabled,
+            saveDisabled: hGrant.elements["save-btn"].disabled,
+            clearDisabled: hGrant.elements["clear-btn"].disabled,
+            chipLabel: hGrant.elements["status-chip-label"].textContent,
+            chipState: hGrant.elements["status-chip"].getAttribute("data-state"),
+            repos: hGrant.elements["repos-list"].children.map((c) => c.textContent),
+            msg: hGrant.elements["status-message"].textContent,
+            msgHidden: hGrant.elements["status-message"].hidden,
+            tone: hGrant.elements["status-message"].getAttribute("data-tone"),
+          };
+
+          // 2c. Live status PERMISSION_DENIED keeps Settings collapsed and reveals Grant Host CTA.
+          const hLivePermDenied = createPopupHarness({
+            ...baseConfig,
+            liveResponse: {
+              ok: false,
+              code: "PERMISSION_DENIED",
+              error: "Host permission revoked.",
+            },
+          });
+          await hLivePermDenied.flush();
+          const livePermDenied = {
+            settingsHidden: hLivePermDenied.elements["settings-panel"].hidden,
+            grantHostHidden: hLivePermDenied.elements["grant-host-btn"].hidden,
+            chipLabel: hLivePermDenied.elements["status-chip-label"].textContent,
+            chipState: hLivePermDenied.elements["status-chip"].getAttribute("data-state"),
+            refreshDisabled: hLivePermDenied.elements["refresh-btn"].disabled,
+          };
+
+          // 3. Saved-token placeholder toggles cleanly across unconfigured -> Save -> Clear.
+          const hPlaceholder = createPopupHarness({
+            liveResponse: { ok: true, active: true, repos: ["apex-eyes"], status: 200 },
+          });
+          await hPlaceholder.flush();
+          const placeholderInitial = hPlaceholder.elements["token-input"].placeholder;
+          hPlaceholder.elements["origin-input"].value = "https://eyes.example.test";
+          hPlaceholder.elements["token-input"].value = "fixture-kill-token-value";
+          await hPlaceholder.elements["config-form"].dispatch("submit", { preventDefault() {} });
+          await hPlaceholder.flush();
+          const placeholderAfterSave = hPlaceholder.elements["token-input"].placeholder;
+          await hPlaceholder.elements["clear-btn"].dispatch("click");
+          await hPlaceholder.flush();
+          const placeholderAfterClear = hPlaceholder.elements["token-input"].placeholder;
+
+          // 4. Direct stopped -> Refresh ON clears stale stopped message and collapses it.
+          let stoppedRefreshStep = 0;
+          const hStoppedRefresh = createPopupHarness({
+            ...baseConfig,
+            killResponse: { ok: true, status: 200 },
+            liveResponse: () => {
+              stoppedRefreshStep += 1;
+              if (stoppedRefreshStep === 1) {
+                return { ok: true, active: true, repos: ["apex-eyes"], status: 200 };
+              }
+              return { ok: true, active: true, repos: ["restarted-repo"], status: 200 };
+            },
+          });
+          await hStoppedRefresh.flush();
+          const initialMsgCollapsed = {
+            hidden: hStoppedRefresh.elements["status-message"].hidden,
+            text: hStoppedRefresh.elements["status-message"].textContent,
+            tone: hStoppedRefresh.elements["status-message"].getAttribute("data-tone"),
+          };
+          await hStoppedRefresh.elements["kill-btn"].dispatch("click");
+          await hStoppedRefresh.elements["kill-btn"].dispatch("click");
+          await hStoppedRefresh.flush();
+          const afterKill = {
+            chipLabel: hStoppedRefresh.elements["status-chip-label"].textContent,
+            emptyText: hStoppedRefresh.elements["repos-empty"].textContent,
+            btnText: hStoppedRefresh.elements["kill-btn"].textContent,
+            msgHidden: hStoppedRefresh.elements["status-message"].hidden,
+            msgText: hStoppedRefresh.elements["status-message"].textContent,
+            msgTone: hStoppedRefresh.elements["status-message"].getAttribute("data-tone"),
+          };
+          await hStoppedRefresh.elements["refresh-btn"].dispatch("click");
+          await hStoppedRefresh.flush();
+          const afterDirectRefresh = {
+            chipLabel: hStoppedRefresh.elements["status-chip-label"].textContent,
+            repos: hStoppedRefresh.elements["repos-list"].children.map((c) => c.textContent),
+            btnText: hStoppedRefresh.elements["kill-btn"].textContent,
+            btnDisabled: hStoppedRefresh.elements["kill-btn"].disabled,
+            msgHidden: hStoppedRefresh.elements["status-message"].hidden,
+            msgText: hStoppedRefresh.elements["status-message"].textContent,
+            msgTone: hStoppedRefresh.elements["status-message"].getAttribute("data-tone"),
+          };
+
+          process.stdout.write(JSON.stringify({
+            offCopy,
+            grantInitial,
+            grantAfterDeny,
+            grantDuringFlight,
+            grantAfterAllow,
+            livePermDenied,
+            placeholderInitial,
+            placeholderAfterSave,
+            placeholderAfterClear,
+            initialMsgCollapsed,
+            afterKill,
+            afterDirectRefresh,
+          }));
+        })();
+        """
+    )
+
+    for key in ("inactive", "netErr", "http502", "http504"):
+        assert result["offCopy"][key] == {
+            "chipLabel": "OFF",
+            "chipState": "off",
+            "emptyText": "No active session.",
+            "reposHidden": True,
+            "msgHidden": True,
+            "msgText": "",
+        }
+
+    assert result["grantInitial"] == {
+        "settingsHidden": True,
+        "ariaExpanded": "false",
+        "chipLabel": "Grant host",
+        "chipState": "setup",
+        "grantHostHidden": False,
+        "grantHostDisabled": False,
+        "refreshDisabled": True,
+        "msgHidden": True,
+        "tokenPlaceholder": "Saved — leave blank to keep",
+        "liveCalls": 0,
+    }
+    assert result["grantAfterDeny"] == {
+        "events": ["permissions.request"],
+        "permRequests": [["https://eyes.example.test/*"]],
+        "settingsHidden": True,
+        "grantHostHidden": False,
+        "grantHostDisabled": False,
+        "msg": "Host permission was denied for https://eyes.example.test/*.",
+        "msgHidden": False,
+        "tone": "error",
+    }
+    assert result["grantDuringFlight"] == {
+        "grantHostDisabled": True,
+        "saveDisabled": True,
+        "clearDisabled": True,
+    }
+    assert result["grantAfterAllow"] == {
+        "permRequestCount": 2,
+        "granted": ["https://eyes.example.test/*"],
+        "removedCalls": [["https://orphan.example.test/*"]],
+        "settingsHidden": True,
+        "grantHostHidden": True,
+        "grantHostDisabled": False,
+        "saveDisabled": False,
+        "clearDisabled": False,
+        "chipLabel": "ON",
+        "chipState": "on",
+        "repos": ["apex-eyes"],
+        "msg": "Host permission granted.",
+        "msgHidden": False,
+        "tone": "ok",
+    }
+    assert result["livePermDenied"] == {
+        "settingsHidden": True,
+        "grantHostHidden": False,
+        "chipLabel": "Grant host",
+        "chipState": "setup",
+        "refreshDisabled": True,
+    }
+
+    assert result["placeholderInitial"] == "Paste kill-only token"
+    assert result["placeholderAfterSave"] == "Saved — leave blank to keep"
+    assert result["placeholderAfterClear"] == "Paste kill-only token"
+
+    assert result["initialMsgCollapsed"] == {
+        "hidden": True,
+        "text": "",
+        "tone": None,
+    }
+    assert result["afterKill"] == {
+        "chipLabel": "OFF",
+        "emptyText": "No active session.",
+        "btnText": "Stopped",
+        "msgHidden": False,
+        "msgText": "apex-eyes daemon and Tailscale Funnel stopped.",
+        "msgTone": "ok",
+    }
+    assert result["afterDirectRefresh"] == {
+        "chipLabel": "ON",
+        "repos": ["restarted-repo"],
+        "btnText": "Kill Switch",
+        "btnDisabled": False,
+        "msgHidden": True,
+        "msgText": "",
+        "msgTone": None,
     }

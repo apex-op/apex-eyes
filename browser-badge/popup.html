@@ -43,6 +43,9 @@
       --radius-md: 10px;
       --radius-lg: 14px;
       --radius-pill: 999px;
+      --card-border: 1px;
+      --card-pad: 14px;
+      --card-inset: calc(var(--card-border) + var(--card-pad));
     }
 
     * {
@@ -66,7 +69,7 @@
       align-items: center;
       justify-content: space-between;
       gap: 10px;
-      padding-bottom: 12px;
+      padding: 0 var(--card-inset) 12px;
       margin-bottom: 12px;
       border-bottom: 1px solid var(--border-subtle);
     }
@@ -108,9 +111,9 @@
 
     .card {
       background: var(--surface);
-      border: 1px solid var(--border-subtle);
+      border: var(--card-border) solid var(--border-subtle);
       border-radius: var(--radius-lg);
-      padding: 14px;
+      padding: var(--card-pad);
       box-shadow:
         inset 0 1px 0 var(--surface-top-highlight),
         0 6px 18px var(--card-shadow);
@@ -125,7 +128,7 @@
       align-items: center;
       justify-content: space-between;
       gap: 8px;
-      margin-bottom: 8px;
+      margin-bottom: 12px;
     }
 
     .status-pill {
@@ -197,16 +200,6 @@
     .status-pill[data-state="auth-error"] .status-dot,
     .status-pill[data-state="error"] .status-dot {
       background: var(--danger);
-    }
-
-    .origin-caption {
-      margin: 0 0 12px;
-      font-size: 11px;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      color: var(--text-muted);
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
     }
 
     .section-label {
@@ -372,7 +365,16 @@
       background: var(--primary-btn-pressed);
     }
 
-    .kill-row {
+    .btn-grant-host {
+      display: block;
+      width: 100%;
+      margin-top: 10px;
+    }
+
+    .kill-footer {
+      margin-top: 14px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border-subtle);
       display: flex;
       flex-direction: column;
       gap: 8px;
@@ -422,10 +424,15 @@
     }
 
     .message {
-      min-height: 16px;
       margin: 0;
       font-size: 11px;
       color: var(--text-secondary);
+    }
+
+    .message[hidden],
+    .message:empty,
+    .btn-grant-host[hidden] {
+      display: none;
     }
 
     .message[data-tone="ok"] {
@@ -474,10 +481,14 @@
         </span>
         <button id="refresh-btn" type="button" class="btn-ghost">Refresh</button>
       </div>
-      <p id="origin-caption" class="origin-caption">No origin configured</p>
       <p class="section-label">Mounted Repositories</p>
       <div id="repos-list" class="repo-chips" hidden></div>
       <p id="repos-empty" class="repos-empty">Configure origin and kill token to check live status.</p>
+      <button id="grant-host-btn" type="button" class="btn-primary btn-grant-host" hidden>Grant Host Permission</button>
+      <div class="kill-footer">
+        <button id="kill-btn" type="button" class="btn-kill" data-state="idle">Kill Switch</button>
+        <p id="status-message" class="message" role="status" aria-live="polite" hidden></p>
+      </div>
     </section>
 
     <section id="settings-panel" class="card" aria-label="Connection Settings" hidden>
@@ -512,11 +523,6 @@
           <button id="clear-btn" type="button">Clear</button>
         </div>
       </form>
-    </section>
-
-    <section class="card kill-row" aria-label="Global Funnel Kill Switch">
-      <button id="kill-btn" type="button" class="btn-kill" data-state="idle">Kill Switch</button>
-      <p id="status-message" class="message" role="status" aria-live="polite"></p>
     </section>
   </main>
 

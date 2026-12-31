@@ -17,11 +17,14 @@
   const refreshBtn = document.getElementById("refresh-btn");
   const statusChip = document.getElementById("status-chip");
   const statusChipLabel = document.getElementById("status-chip-label");
-  const originCaption = document.getElementById("origin-caption");
   const reposList = document.getElementById("repos-list");
   const reposEmpty = document.getElementById("repos-empty");
+  const grantHostBtn = document.getElementById("grant-host-btn");
   const statusMessage = document.getElementById("status-message");
   const killBtn = document.getElementById("kill-btn");
+
+  const TOKEN_PLACEHOLDER_EMPTY = "Paste kill-only token";
+  const TOKEN_PLACEHOLDER_SAVED = "Saved — leave blank to keep";
 
   let hasStoredToken = false;
   let storedPermissionPattern = null;
@@ -32,8 +35,10 @@
 
   function setMessage(text, tone) {
     liveStatusErrorShown = false;
-    statusMessage.textContent = text;
-    if (tone) {
+    const normalized = typeof text === "string" ? text.trim() : "";
+    statusMessage.textContent = normalized;
+    statusMessage.hidden = normalized.length === 0;
+    if (normalized.length > 0 && tone) {
       statusMessage.setAttribute("data-tone", tone);
     } else {
       statusMessage.removeAttribute("data-tone");
@@ -47,6 +52,27 @@
     }
     if (clearBtn) {
       clearBtn.disabled = configMutationInFlight;
+    }
+    if (grantHostBtn) {
+      grantHostBtn.disabled = configMutationInFlight;
+    }
+  }
+
+  function setGrantHostVisible(visible) {
+    if (grantHostBtn) {
+      grantHostBtn.hidden = !visible;
+    }
+  }
+
+  function syncTokenInputState(saved) {
+    const isSaved = Boolean(saved);
+    if (tokenInput) {
+      tokenInput.placeholder = isSaved ? TOKEN_PLACEHOLDER_SAVED : TOKEN_PLACEHOLDER_EMPTY;
+    }
+    if (tokenHint) {
+      tokenHint.textContent = isSaved
+        ? "Kill token saved. Leave blank to keep existing token."
+        : "Stored locally in chrome.storage.local; never echoed back.";
     }
   }
 
@@ -178,7 +204,10 @@
         setMessage(state.detail, "");
       } else if (
         state.status === "idle" &&
-        (prevStatus === "confirming" || prevStatus === "error")
+        (prevStatus === "confirming" ||
+          prevStatus === "error" ||
+          prevStatus === "stopped" ||
+          prevStatus === "stopping")
       ) {
         setMessage("", "");
       }
@@ -187,7 +216,7 @@
       statusRequestSeq += 1;
       refreshBtn.disabled = !isReadyForLiveCheck;
       setStatusChip("OFF", "off");
-      renderRepos([], "Daemon stopped.");
+      renderRepos([], "No active session.");
     },
   });
 
@@ -222,6 +251,7 @@
     }
 
     if (live && live.ok === true) {
+      setGrantHostVisible(false);
       if (liveStatusErrorShown) {
         setMessage("", "");
       }
@@ -233,7 +263,7 @@
         }
       } else {
         setStatusChip("OFF", "off");
-        renderRepos([], "Daemon is stopped.");
+        renderRepos([], "No active session.");
       }
       return;
     }
@@ -242,6 +272,7 @@
     const status = live && typeof live.status === "number" ? live.status : null;
 
     if (code === shared.KILL_ERROR_CODES.AUTH_ERROR) {
+      setGrantHostVisible(false);
       setStatusChip("Auth error", "auth-error");
       renderRepos([], "Kill token rejected (401/403). Update token in Settings.");
       if (live && live.error) {
@@ -261,14 +292,16 @@
       code === shared.KILL_ERROR_CODES.NETWORK_ERROR ||
       (code === shared.KILL_ERROR_CODES.HTTP_ERROR && (status === 502 || status === 504))
     ) {
+      setGrantHostVisible(false);
       setStatusChip("OFF", "off");
-      renderRepos([], "Daemon unreachable or Funnel is off.");
+      renderRepos([], "No active session.");
       return;
     }
 
     if (code === shared.KILL_ERROR_CODES.NOT_CONFIGURED) {
       isReadyForLiveCheck = false;
       refreshBtn.disabled = true;
+      setGrantHostVisible(false);
       setStatusChip("Not configured", "setup");
       setSettingsExpanded(true);
       renderRepos([], "Configure origin and kill token in Settings.");
@@ -279,11 +312,13 @@
       isReadyForLiveCheck = false;
       refreshBtn.disabled = true;
       setStatusChip("Grant host", "setup");
-      setSettingsExpanded(true);
-      renderRepos([], "Click Save in Settings to grant host permission.");
+      setSettingsExpanded(false);
+      setGrantHostVisible(true);
+      renderRepos([], "Host permission is required to check live status.");
       return;
     }
 
+    setGrantHostVisible(false);
     setStatusChip(status ? `Error ${status}` : "Error", "error");
     renderRepos([], (live && live.error) || "Unable to query daemon status.");
   }
@@ -306,11 +341,11 @@
     if (!status || !status.ok) {
       isReadyForLiveCheck = false;
       refreshBtn.disabled = true;
+      setGrantHostVisible(false);
       if (liveStatusErrorShown) {
         setMessage("", "");
       }
       setStatusChip("Error", "error");
-      originCaption.textContent = "Unable to load local configuration";
       renderRepos([], (status && status.error) || "Service worker unavailable.");
       return;
     }
@@ -320,20 +355,14 @@
 
     if (status.origin) {
       originInput.value = status.origin;
-      originCaption.textContent = status.origin;
-    } else {
-      originCaption.textContent = "No origin configured";
     }
 
-    if (hasStoredToken) {
-      tokenHint.textContent = "Kill token saved. Leave blank to keep existing token.";
-    } else {
-      tokenHint.textContent = "Stored locally in chrome.storage.local; never echoed back.";
-    }
+    syncTokenInputState(hasStoredToken);
 
     if (status.configured && status.hasPermission) {
       isReadyForLiveCheck = true;
       refreshBtn.disabled = false;
+      setGrantHostVisible(false);
       if (!preserveSettingsState) {
         const wasOpen = !settingsPanel.hidden;
         setSettingsExpanded(false);
@@ -349,11 +378,19 @@
         setMessage("", "");
       }
       setStatusChip("Grant host", "setup");
-      setSettingsExpanded(true);
-      renderRepos([], "Credentials saved. Click Save to grant host permission.");
+      setGrantHostVisible(true);
+      if (!preserveSettingsState) {
+        const wasOpen = !settingsPanel.hidden;
+        setSettingsExpanded(false);
+        if (wasOpen && focusToggleOnCollapse && typeof settingsToggle.focus === "function") {
+          settingsToggle.focus();
+        }
+      }
+      renderRepos([], "Credentials saved. Grant host permission to check live status.");
     } else {
       isReadyForLiveCheck = false;
       refreshBtn.disabled = true;
+      setGrantHostVisible(false);
       if (liveStatusErrorShown) {
         setMessage("", "");
       }
@@ -370,6 +407,58 @@
   refreshBtn.addEventListener("click", () => {
     refreshLiveStatus();
   });
+
+  if (grantHostBtn) {
+    grantHostBtn.addEventListener("click", async () => {
+      if (configMutationInFlight) {
+        return;
+      }
+      const targetPattern = storedPermissionPattern;
+      if (!targetPattern) {
+        setMessage("Configure a valid origin in Settings first.", "error");
+        setGrantHostVisible(false);
+        setSettingsExpanded(true);
+        return;
+      }
+
+      let granted = false;
+      let shouldRefresh = false;
+      setConfigMutationBusy(true);
+      try {
+        // Invoke chrome.permissions.request as the first await so Brave keeps
+        // the user-gesture activation token for the native permission dialog.
+        try {
+          granted = Boolean(
+            await chrome.permissions.request({
+              origins: [targetPattern],
+            })
+          );
+        } catch (_err) {
+          granted = false;
+        }
+
+        if (granted) {
+          statusRequestSeq += 1;
+          killController.resetToIdle();
+          await revokeHostPermissions({
+            keepPattern: targetPattern,
+            fallbackPatterns: [],
+          });
+          setMessage("Host permission granted.", "ok");
+          shouldRefresh = true;
+        } else {
+          setGrantHostVisible(true);
+          setMessage(`Host permission was denied for ${targetPattern}.`, "error");
+        }
+      } finally {
+        setConfigMutationBusy(false);
+      }
+
+      if (shouldRefresh) {
+        await refreshStatus({ focusToggleOnCollapse: true });
+      }
+    });
+  }
 
   formEl.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -426,8 +515,7 @@
       hasStoredToken = true;
       storedPermissionPattern = originCheck.permissionPattern;
       tokenInput.value = "";
-      originCaption.textContent = originCheck.origin;
-      tokenHint.textContent = "Kill token saved. Leave blank to keep existing token.";
+      syncTokenInputState(true);
       killController.resetToIdle();
 
       let granted = false;
@@ -517,6 +605,8 @@
       storedPermissionPattern = null;
       isReadyForLiveCheck = false;
       refreshBtn.disabled = true;
+      setGrantHostVisible(false);
+      syncTokenInputState(false);
       killController.resetToIdle();
 
       await revokeHostPermissions({
