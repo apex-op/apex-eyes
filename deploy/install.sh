@@ -15,6 +15,12 @@ SYSTEMD_DIR="/etc/systemd/system"
 SERVICE_USER="apexeyes"
 PYTHON_BIN="/usr/bin/python3"
 
+STAGE_DIR=""
+BACKUP_DIR=""
+FAILED_DIR=""
+TMP_WRAPPER=""
+TMP_ENV=""
+
 usage() {
   cat <<'EOF'
 Usage: sudo deploy/install.sh [options]
@@ -391,6 +397,121 @@ for name in sorted(os.listdir(bin_dir)):
 PY
 }
 
+cleanup_install_artifacts() {
+  if [[ -n "${STAGE_DIR:-}" && ( -e "$STAGE_DIR" || -L "$STAGE_DIR" ) ]]; then
+    rm -rf "$STAGE_DIR" || true
+  fi
+  if [[ -n "${FAILED_DIR:-}" && ( -e "$FAILED_DIR" || -L "$FAILED_DIR" ) ]]; then
+    rm -rf "$FAILED_DIR" || true
+  fi
+  if [[ -n "${BACKUP_DIR:-}" && ( -e "$BACKUP_DIR" || -L "$BACKUP_DIR" ) ]]; then
+    if [[ -n "${INSTALL_DIR:-}" && ! -e "$INSTALL_DIR" && ! -L "$INSTALL_DIR" ]]; then
+      if mv -T "$BACKUP_DIR" "$INSTALL_DIR"; then
+        BACKUP_DIR=""
+      else
+        echo "warning: failed to restore backup runtime $BACKUP_DIR -> $INSTALL_DIR; preserving backup" >&2
+      fi
+    else
+      rm -rf "$BACKUP_DIR" || true
+      BACKUP_DIR=""
+    fi
+  fi
+  if [[ -n "${TMP_WRAPPER:-}" && ( -e "$TMP_WRAPPER" || -L "$TMP_WRAPPER" ) ]]; then
+    rm -f "$TMP_WRAPPER" || true
+  fi
+  if [[ -n "${TMP_ENV:-}" && ( -e "$TMP_ENV" || -L "$TMP_ENV" ) ]]; then
+    rm -f "$TMP_ENV" || true
+  fi
+}
+
+swap_and_verify_install_dir() {
+  if [[ $# -ge 1 ]]; then
+    STAGE_DIR="$1"
+  fi
+  if [[ $# -ge 2 ]]; then
+    INSTALL_DIR="$2"
+  fi
+
+  if [[ -z "${STAGE_DIR:-}" || -z "${INSTALL_DIR:-}" ]]; then
+    echo "error: swap_and_verify_install_dir requires non-empty STAGE_DIR and INSTALL_DIR" >&2
+    return 1
+  fi
+
+  local had_existing=0
+  if [[ -e "$INSTALL_DIR" || -L "$INSTALL_DIR" ]]; then
+    had_existing=1
+    BACKUP_DIR="$(mktemp -d "${INSTALL_DIR}.prev.XXXXXX")"
+    if [[ -d "$INSTALL_DIR" && ! -L "$INSTALL_DIR" ]]; then
+      mv -T "$INSTALL_DIR" "$BACKUP_DIR"
+    else
+      rmdir "$BACKUP_DIR"
+      mv -T "$INSTALL_DIR" "$BACKUP_DIR"
+    fi
+    if ! mv -T "$STAGE_DIR" "$INSTALL_DIR"; then
+      if mv -T "$BACKUP_DIR" "$INSTALL_DIR"; then
+        BACKUP_DIR=""
+      else
+        local preserved_backup="$BACKUP_DIR"
+        BACKUP_DIR=""
+        echo "error: failed to restore $preserved_backup -> $INSTALL_DIR; backup preserved at $preserved_backup" >&2
+      fi
+      echo "error: failed to swap staged runtime into $INSTALL_DIR" >&2
+      return 1
+    fi
+    STAGE_DIR=""
+  else
+    mv -T "$STAGE_DIR" "$INSTALL_DIR"
+    STAGE_DIR=""
+  fi
+
+  if ! "$INSTALL_DIR/.venv/bin/python" -I -c "import apex_eyes"; then
+    echo "error: post-swap smoke check failed for $INSTALL_DIR; rolling back" >&2
+    if [[ "$had_existing" -eq 1 ]]; then
+      local removed_broken=0
+      if FAILED_DIR="$(mktemp -d "${INSTALL_DIR}.failed.XXXXXX")"; then
+        if mv -T "$INSTALL_DIR" "$FAILED_DIR"; then
+          removed_broken=1
+        else
+          rmdir "$FAILED_DIR" 2>/dev/null || true
+          FAILED_DIR=""
+        fi
+      fi
+      if [[ "$removed_broken" -eq 0 ]]; then
+        if rm -rf "$INSTALL_DIR"; then
+          removed_broken=1
+        fi
+      fi
+
+      if [[ "$removed_broken" -eq 1 ]]; then
+        if mv -T "$BACKUP_DIR" "$INSTALL_DIR"; then
+          BACKUP_DIR=""
+        else
+          local preserved_backup="$BACKUP_DIR"
+          BACKUP_DIR=""
+          echo "error: rollback failed to restore $preserved_backup -> $INSTALL_DIR; backup preserved at $preserved_backup" >&2
+        fi
+      else
+        local preserved_backup="$BACKUP_DIR"
+        BACKUP_DIR=""
+        echo "error: could not remove broken $INSTALL_DIR; previous runtime preserved at $preserved_backup" >&2
+      fi
+
+      if [[ -n "${FAILED_DIR:-}" && ( -e "$FAILED_DIR" || -L "$FAILED_DIR" ) ]]; then
+        rm -rf "$FAILED_DIR" || true
+        FAILED_DIR=""
+      fi
+    else
+      rm -rf "$INSTALL_DIR" || true
+    fi
+    return 1
+  fi
+
+  if [[ -n "${BACKUP_DIR:-}" && ( -e "$BACKUP_DIR" || -L "$BACKUP_DIR" ) ]]; then
+    rm -rf "$BACKUP_DIR"
+    BACKUP_DIR=""
+  fi
+}
+
 main() {
   PUBLIC_ORIGIN=""
   OFFLINE=0
@@ -477,21 +598,11 @@ PY
 
   STAGE_DIR=""
   BACKUP_DIR=""
+  FAILED_DIR=""
   TMP_WRAPPER=""
   TMP_ENV=""
 
-  cleanup() {
-    if [[ -n "$STAGE_DIR" && -e "$STAGE_DIR" ]]; then
-      rm -rf "$STAGE_DIR"
-    fi
-    if [[ -n "$TMP_WRAPPER" && -e "$TMP_WRAPPER" ]]; then
-      rm -f "$TMP_WRAPPER"
-    fi
-    if [[ -n "$TMP_ENV" && -e "$TMP_ENV" ]]; then
-      rm -f "$TMP_ENV"
-    fi
-  }
-  trap cleanup EXIT
+  trap cleanup_install_artifacts EXIT
 
   if ! getent group "$SERVICE_USER" >/dev/null 2>&1; then
     groupadd --system "$SERVICE_USER"
@@ -531,28 +642,7 @@ PY
   chown -R root:root "$STAGE_DIR"
   chmod -R u=rwX,go=rX "$STAGE_DIR"
 
-  if [[ -e "$INSTALL_DIR" || -L "$INSTALL_DIR" ]]; then
-    BACKUP_DIR="$(mktemp -d "${INSTALL_DIR}.prev.XXXXXX")"
-    if [[ -d "$INSTALL_DIR" && ! -L "$INSTALL_DIR" ]]; then
-      mv -T "$INSTALL_DIR" "$BACKUP_DIR"
-    else
-      rmdir "$BACKUP_DIR"
-      mv -T "$INSTALL_DIR" "$BACKUP_DIR"
-    fi
-    if ! mv -T "$STAGE_DIR" "$INSTALL_DIR"; then
-      mv -T "$BACKUP_DIR" "$INSTALL_DIR" || true
-      echo "error: failed to swap staged runtime into $INSTALL_DIR" >&2
-      exit 1
-    fi
-    STAGE_DIR=""
-    rm -rf "$BACKUP_DIR"
-    BACKUP_DIR=""
-  else
-    mv -T "$STAGE_DIR" "$INSTALL_DIR"
-    STAGE_DIR=""
-  fi
-
-  "$INSTALL_DIR/.venv/bin/python" -I -c "import apex_eyes"
+  swap_and_verify_install_dir "$STAGE_DIR" "$INSTALL_DIR"
 
   TMP_WRAPPER="$(mktemp "$(dirname "$CLI_WRAPPER")/.apex-eyes.XXXXXX")"
   cat > "$TMP_WRAPPER" <<'EOF'

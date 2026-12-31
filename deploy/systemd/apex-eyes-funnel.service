@@ -5,7 +5,7 @@ After=apex-eyes.service tailscaled.service
 Requires=tailscaled.service
 
 [Service]
-Type=simple
+Type=exec
 ExecStart=/usr/bin/tailscale funnel --https=443 8788
 ExecStopPost=-/usr/bin/tailscale funnel --https=443 off
 Restart=no

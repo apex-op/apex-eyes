@@ -57,6 +57,8 @@ class FakeSystemctl:
         service_active: bool = False,
         funnel_active: bool = False,
         stop_rc: int = 0,
+        stop_funnel_rc: int | None = None,
+        stop_service_rc: int | None = None,
         main_pid: str = "4242",
         main_pid_rc: int = 0,
         restart_rc: int = 0,
@@ -67,6 +69,8 @@ class FakeSystemctl:
         self.service_active = service_active
         self.funnel_active = funnel_active
         self.stop_rc = stop_rc
+        self.stop_funnel_rc = stop_funnel_rc
+        self.stop_service_rc = stop_service_rc
         self.main_pid = main_pid
         self.main_pid_rc = main_pid_rc
         self.restart_rc = restart_rc
@@ -106,10 +110,22 @@ class FakeSystemctl:
             return CommandResult(returncode=0)
         if verb == "stop" and len(cmd) == 2:
             if cmd[1] == SERVICE_UNIT:
-                self.service_active = False
-                self.funnel_active = False
-            elif cmd[1] == FUNNEL_UNIT:
-                self.funnel_active = False
+                rc = self.stop_rc if self.stop_service_rc is None else self.stop_service_rc
+                if rc == 0:
+                    self.service_active = False
+                    self.funnel_active = False
+                return CommandResult(
+                    returncode=rc,
+                    stderr="stop service failed" if rc not in {0, 5} else "",
+                )
+            if cmd[1] == FUNNEL_UNIT:
+                rc = self.stop_rc if self.stop_funnel_rc is None else self.stop_funnel_rc
+                if rc == 0:
+                    self.funnel_active = False
+                return CommandResult(
+                    returncode=rc,
+                    stderr="stop funnel failed" if rc not in {0, 5} else "",
+                )
             return CommandResult(returncode=self.stop_rc)
         if verb == "is-active" and len(cmd) == 2:
             active = (
@@ -827,7 +843,7 @@ def test_systemd_unit_templates_hardening_invariants() -> None:
         "BindsTo=apex-eyes.service",
         "After=apex-eyes.service tailscaled.service",
         "Requires=tailscaled.service",
-        "Type=simple",
+        "Type=exec",
         "ExecStart=/usr/bin/tailscale funnel --https=443 8788",
         "ExecStopPost=-/usr/bin/tailscale funnel --https=443 off",
         "Restart=no",
@@ -840,6 +856,7 @@ def test_systemd_unit_templates_hardening_invariants() -> None:
         assert directive in funnel_text, (
             f"Missing directive in apex-eyes-funnel.service: {directive}"
         )
+    assert "Type=simple" not in funnel_text
     assert "--bg" not in funnel_text
 
     assert "APEX_EYES_PUBLIC_ORIGIN=https://<APEX_MINI_TS_FQDN>" in env_example
@@ -886,6 +903,8 @@ def test_deploy_scripts_syntax_permissions_and_invariants() -> None:
     assert "validate_uv_bin" in install_text
     assert "validate_public_origin_arg" in install_text
     assert "stage_source_tree" in install_text
+    assert "swap_and_verify_install_dir" in install_text
+    assert "cleanup_install_artifacts" in install_text
     assert "mv -T" in install_text
     assert "cp -a" not in install_text
     assert "systemctl enable" not in install_text
@@ -1862,3 +1881,416 @@ def test_uninstall_sh_remove_service_user_and_group(tmp_path: Path) -> None:
     fail_group = run_remove(userdel_rc=0, groupdel_rc=8)
     assert fail_group.returncode == 8
     assert "groupdel exit code 8" in fail_group.stderr
+
+
+# ---------------------------------------------------------------------------
+# 8. UNIT-21 Hardening Tests: dir_fd TOCTOU, fail-closed cmd_off, installer rollback
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_host_repo_mount_dir_fd_toctou_and_symlinks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dev_root = tmp_path / "dev"
+    dev_root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    # 1. Intermediate directory swapped to a symlink right after candidate.resolve(strict=True)
+    #    must fail closed with ELOOP rather than following the symlink.
+    nested = dev_root / "nested"
+    sub_git = nested / "sub.git"
+    sub_git.mkdir(parents=True)
+    (sub_git / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    repo_direct = dev_root / "repo-direct"
+    repo_direct.mkdir()
+    (repo_direct / ".git").write_text("gitdir: ../nested/sub.git\n", encoding="utf-8")
+
+    real_resolve = Path.resolve
+    expected_sub_git = real_resolve(sub_git, strict=True)
+    swapped_nested = outside / "swapped-nested"
+
+    def swap_intermediate_resolve(self: Path, strict: bool = False) -> Path:
+        resolved = real_resolve(self, strict=strict)
+        if resolved == expected_sub_git and not nested.is_symlink():
+            nested.rename(swapped_nested)
+            nested.symlink_to(swapped_nested)
+        return resolved
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "resolve", swap_intermediate_resolve)
+        with pytest.raises(CliError, match="Refusing symlink component"):
+            resolve_host_repo_mount(dev_root, "repo-direct")
+
+    # Restore nested as a real directory for clean state.
+    nested.unlink()
+    swapped_nested.rename(nested)
+
+    # 2. Linked worktree: symlinked `worktrees` dir swapped after resolve() fails closed (ELOOP).
+    main_git = dev_root / "main" / ".git"
+    wt_meta = main_git / "worktrees" / "feat"
+    wt_meta.mkdir(parents=True)
+    (main_git / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (wt_meta / "HEAD").write_text("ref: refs/heads/feat\n", encoding="utf-8")
+    wt_repo = dev_root / "wt-feat"
+    wt_repo.mkdir()
+    (wt_repo / ".git").write_text("gitdir: ../main/.git/worktrees/feat\n", encoding="utf-8")
+
+    worktrees_dir = main_git / "worktrees"
+    expected_wt_meta = real_resolve(wt_meta, strict=True)
+    moved_worktrees = outside / "moved-worktrees"
+
+    def swap_worktrees_resolve(self: Path, strict: bool = False) -> Path:
+        resolved = real_resolve(self, strict=strict)
+        if resolved == expected_wt_meta and not worktrees_dir.is_symlink():
+            worktrees_dir.rename(moved_worktrees)
+            worktrees_dir.symlink_to(moved_worktrees)
+        return resolved
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "resolve", swap_worktrees_resolve)
+        with pytest.raises(CliError, match="Refusing symlink component"):
+            resolve_host_repo_mount(dev_root, "wt-feat")
+
+    worktrees_dir.unlink()
+    moved_worktrees.rename(worktrees_dir)
+
+    # 3. Linked worktree: symlinked `worktrees/<wt_name>` swapped after resolve() fails closed.
+    moved_entry = outside / "moved-entry"
+
+    def swap_entry_resolve(self: Path, strict: bool = False) -> Path:
+        resolved = real_resolve(self, strict=strict)
+        if resolved == expected_wt_meta and not wt_meta.is_symlink():
+            wt_meta.rename(moved_entry)
+            wt_meta.symlink_to(moved_entry)
+        return resolved
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "resolve", swap_entry_resolve)
+        with pytest.raises(CliError, match="Refusing symlink component"):
+            resolve_host_repo_mount(dev_root, "wt-feat")
+
+    wt_meta.unlink()
+    moved_entry.rename(wt_meta)
+
+    # 4. Symlinked or missing HEAD inside common git dir or worktrees/<wt_name> rejected.
+    external_head = outside / "HEAD"
+    external_head.write_text("ref: refs/heads/main\n", encoding="utf-8")
+
+    (wt_meta / "HEAD").unlink()
+    with pytest.raises(CliError, match="regular HEAD file"):
+        resolve_host_repo_mount(dev_root, "wt-feat")
+    (wt_meta / "HEAD").symlink_to(external_head)
+    with pytest.raises(CliError, match="regular HEAD file"):
+        resolve_host_repo_mount(dev_root, "wt-feat")
+    (wt_meta / "HEAD").unlink()
+    (wt_meta / "HEAD").write_text("ref: refs/heads/feat\n", encoding="utf-8")
+
+    (main_git / "HEAD").unlink()
+    with pytest.raises(CliError, match="regular HEAD file"):
+        resolve_host_repo_mount(dev_root, "wt-feat")
+    (main_git / "HEAD").symlink_to(external_head)
+    with pytest.raises(CliError, match="regular HEAD file"):
+        resolve_host_repo_mount(dev_root, "wt-feat")
+    (main_git / "HEAD").unlink()
+    (main_git / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+
+    # 5. Non-directory gitdir target rejected with ENOTDIR.
+    not_a_dir_target = dev_root / "not-a-dir.git"
+    not_a_dir_target.write_text("plain file\n", encoding="utf-8")
+    file_git_repo = dev_root / "file-git-repo"
+    file_git_repo.mkdir()
+    (file_git_repo / ".git").write_text("gitdir: ../not-a-dir.git\n", encoding="utf-8")
+    with pytest.raises(CliError, match="not a real directory"):
+        resolve_host_repo_mount(dev_root, "file-git-repo")
+
+    # 6. host_git_dir_id comes from os.fstat(host_git_fd) of the opened real directory,
+    #    unaffected even if the path is replaced after the FD is opened.
+    fd = os.open(main_git, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        expected_st = os.fstat(fd)
+    finally:
+        os.close(fd)
+    expected_id = (expected_st.st_dev, expected_st.st_ino)
+
+    spec = resolve_host_repo_mount(dev_root, "wt-feat")
+    assert spec.host_git_dir == main_git.resolve()
+    assert spec.host_git_dir_id == expected_id
+
+    real_lstat = os.lstat
+    replaced_once = False
+    moved_main_git = outside / "moved-main-git"
+
+    def swap_after_open_lstat(
+        path: Any,
+        *,
+        dir_fd: int | None = None,
+    ) -> os.stat_result:
+        nonlocal replaced_once
+        st = real_lstat(path, dir_fd=dir_fd)
+        if dir_fd is not None and path == "HEAD" and not replaced_once:
+            replaced_once = True
+            # Move original main/.git aside and put a fresh directory at the same path.
+            main_git.rename(moved_main_git)
+            main_git.mkdir()
+        return st
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "lstat", swap_after_open_lstat)
+        spec_after_swap = resolve_host_repo_mount(dev_root, "wt-feat")
+    assert replaced_once is True
+    assert spec_after_swap.host_git_dir_id == expected_id
+    # New directory at main_git has a different inode, confirming os.fstat(host_git_fd) was used.
+    new_st = os.lstat(main_git)
+    assert (new_st.st_dev, new_st.st_ino) != expected_id
+
+
+def test_cmd_off_and_last_drop_fail_closed_teardown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dev_root = tmp_path / "dev"
+    dev_root.mkdir()
+    (dev_root / "alpha").mkdir()
+    dropin_path = tmp_path / "run" / "apex-eyes.service.d" / "mounts.conf"
+
+    def seed_dropin() -> None:
+        write_dropin_atomic(
+            dropin_path,
+            render_mounts_dropin([resolve_host_repo_mount(dev_root, "alpha")]),
+        )
+
+    # 1. Funnel stop failure still stops service, removes drop-in, runs daemon-reload, exits 1.
+    seed_dropin()
+    ctl_funnel_fail = FakeSystemctl(service_active=True, funnel_active=True, stop_funnel_rc=1)
+    out = io.StringIO()
+    err = io.StringIO()
+    rc = run_cli(
+        ["--dropin-path", str(dropin_path), "off"],
+        systemctl=ctl_funnel_fail,
+        stdout=out,
+        stderr=err,
+    )
+    assert rc == 1
+    assert out.getvalue() == ""
+    assert "stop apex-eyes-funnel.service failed" in err.getvalue()
+    assert ctl_funnel_fail.calls == [
+        ["stop", FUNNEL_UNIT],
+        ["stop", SERVICE_UNIT],
+        ["daemon-reload"],
+    ]
+    assert ctl_funnel_fail.service_active is False
+    assert not dropin_path.exists()
+    assert not dropin_path.parent.exists()
+
+    # 2. Multi-step failure attempts all 4 steps and combines every error in stderr.
+    seed_dropin()
+    ctl_multi_fail = FakeSystemctl(
+        service_active=True,
+        funnel_active=True,
+        stop_funnel_rc=1,
+        stop_service_rc=1,
+        daemon_reload_rc=1,
+    )
+    remove_called = False
+
+    def failing_remove_dropin(_path: Path) -> None:
+        nonlocal remove_called
+        remove_called = True
+        raise CliError("Failed to remove drop-in: permission denied")
+
+    out = io.StringIO()
+    err = io.StringIO()
+    with monkeypatch.context() as mp:
+        mp.setattr("apex_eyes.cli.remove_dropin", failing_remove_dropin)
+        rc = run_cli(
+            ["--dropin-path", str(dropin_path), "off"],
+            systemctl=ctl_multi_fail,
+            stdout=out,
+            stderr=err,
+        )
+    assert rc == 1
+    assert out.getvalue() == ""
+    assert remove_called is True
+    assert ctl_multi_fail.calls == [
+        ["stop", FUNNEL_UNIT],
+        ["stop", SERVICE_UNIT],
+        ["daemon-reload"],
+    ]
+    err_text = err.getvalue()
+    assert "stop apex-eyes-funnel.service failed" in err_text
+    assert "stop apex-eyes.service failed" in err_text
+    assert "Failed to remove drop-in: permission denied" in err_text
+    assert "daemon-reload failed" in err_text
+
+    # 3. Last-repo `drop` delegates to `cmd_off` and preserves fail-closed teardown.
+    seed_dropin()
+    ctl_drop_fail = FakeSystemctl(service_active=True, funnel_active=True, stop_funnel_rc=1)
+    out = io.StringIO()
+    err = io.StringIO()
+    rc = run_cli(
+        [
+            "--dev-root",
+            str(dev_root),
+            "--dropin-path",
+            str(dropin_path),
+            "drop",
+            "alpha",
+        ],
+        systemctl=ctl_drop_fail,
+        stdout=out,
+        stderr=err,
+    )
+    assert rc == 1
+    assert out.getvalue() == ""
+    assert "stop apex-eyes-funnel.service failed" in err.getvalue()
+    assert ctl_drop_fail.calls == [
+        ["is-active", SERVICE_UNIT],
+        ["stop", FUNNEL_UNIT],
+        ["stop", SERVICE_UNIT],
+        ["daemon-reload"],
+    ]
+    assert ctl_drop_fail.service_active is False
+    assert not dropin_path.exists()
+
+    # 4. Exit code 5 (unit not loaded) on stop still succeeds cleanly.
+    seed_dropin()
+    ctl_rc5 = FakeSystemctl(stop_funnel_rc=5, stop_service_rc=5)
+    out = io.StringIO()
+    err = io.StringIO()
+    rc = run_cli(
+        ["--dropin-path", str(dropin_path), "off"],
+        systemctl=ctl_rc5,
+        stdout=out,
+        stderr=err,
+    )
+    assert rc == 0, err.getvalue()
+    assert "apex-eyes stopped" in out.getvalue()
+    assert not dropin_path.exists()
+
+
+def test_install_sh_swap_and_verify_and_cleanup_artifacts(tmp_path: Path) -> None:
+    install_sh = REPO_ROOT / "deploy/install.sh"
+
+    def make_runtime_dir(path: Path, version_tag: str, *, smoke_rc: int) -> None:
+        bin_dir = path / ".venv" / "bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        (path / "VERSION").write_text(version_tag, encoding="utf-8")
+        py_stub = bin_dir / "python"
+        py_stub.write_text(
+            "#!/usr/bin/env bash\n"
+            f'if [[ "$*" != "-I -c import apex_eyes" ]]; then exit 99; fi\n'
+            f"exit {smoke_rc}\n",
+            encoding="utf-8",
+        )
+        py_stub.chmod(0o755)
+
+    def run_bash(snippet: str, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(  # noqa: S603
+            [
+                "/usr/bin/bash",
+                "-c",
+                f'set -euo pipefail; source "{install_sh}"; trap cleanup_install_artifacts EXIT; '
+                + snippet,
+                "bash",
+                *args,
+            ],
+            env={"PATH": "/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # 1. Upgrade pass: swaps stage -> install, passes smoke check, removes BACKUP_DIR.
+    case1 = tmp_path / "case1-upgrade-pass"
+    case1.mkdir()
+    install1 = case1 / "apex-eyes"
+    stage1 = case1 / "apex-eyes.stage.111111"
+    make_runtime_dir(install1, "v1-old", smoke_rc=0)
+    make_runtime_dir(stage1, "v2-new", smoke_rc=0)
+    res1 = run_bash('swap_and_verify_install_dir "$1" "$2"', str(stage1), str(install1))
+    assert res1.returncode == 0, res1.stderr
+    assert (install1 / "VERSION").read_text(encoding="utf-8") == "v2-new"
+    assert sorted(p.name for p in case1.iterdir()) == ["apex-eyes"]
+
+    # 2. Upgrade post-swap smoke-check failure: rolls back BACKUP_DIR -> INSTALL_DIR cleanly.
+    case2 = tmp_path / "case2-upgrade-rollback"
+    case2.mkdir()
+    install2 = case2 / "apex-eyes"
+    stage2 = case2 / "apex-eyes.stage.222222"
+    make_runtime_dir(install2, "v1-good", smoke_rc=0)
+    make_runtime_dir(stage2, "v2-broken", smoke_rc=1)
+    res2 = run_bash('swap_and_verify_install_dir "$1" "$2"', str(stage2), str(install2))
+    assert res2.returncode != 0
+    assert "smoke check failed" in res2.stderr
+    assert (install2 / "VERSION").read_text(encoding="utf-8") == "v1-good"
+    assert sorted(p.name for p in case2.iterdir()) == ["apex-eyes"]
+
+    # 3. Fresh-install post-swap smoke-check failure: removes broken INSTALL_DIR, zero leftovers.
+    case3 = tmp_path / "case3-fresh-fail"
+    case3.mkdir()
+    install3 = case3 / "apex-eyes"
+    stage3 = case3 / "apex-eyes.stage.333333"
+    make_runtime_dir(stage3, "v1-broken", smoke_rc=1)
+    res3 = run_bash('swap_and_verify_install_dir "$1" "$2"', str(stage3), str(install3))
+    assert res3.returncode != 0
+    assert "smoke check failed" in res3.stderr
+    assert not install3.exists()
+    assert list(case3.iterdir()) == []
+
+    # 4. cleanup_install_artifacts restores BACKUP_DIR when INSTALL_DIR is missing and cleans temps.
+    case4 = tmp_path / "case4-cleanup-restore"
+    case4.mkdir()
+    install4 = case4 / "apex-eyes"
+    backup4 = case4 / "apex-eyes.prev.444444"
+    stage4 = case4 / "apex-eyes.stage.444444"
+    failed4 = case4 / "apex-eyes.failed.444444"
+    tmp_wrap4 = case4 / ".apex-eyes.wrap"
+    tmp_env4 = case4 / ".apex-eyes.env"
+    make_runtime_dir(backup4, "v1-backup", smoke_rc=0)
+    stage4.mkdir()
+    failed4.mkdir()
+    tmp_wrap4.write_text("w", encoding="utf-8")
+    tmp_env4.write_text("e", encoding="utf-8")
+    res4 = run_bash(
+        'INSTALL_DIR="$1"; BACKUP_DIR="$2"; STAGE_DIR="$3"; FAILED_DIR="$4"; '
+        'TMP_WRAPPER="$5"; TMP_ENV="$6"; cleanup_install_artifacts',
+        str(install4),
+        str(backup4),
+        str(stage4),
+        str(failed4),
+        str(tmp_wrap4),
+        str(tmp_env4),
+    )
+    assert res4.returncode == 0, res4.stderr
+    assert (install4 / "VERSION").read_text(encoding="utf-8") == "v1-backup"
+    assert sorted(p.name for p in case4.iterdir()) == ["apex-eyes"]
+
+    # 5. cleanup_install_artifacts removes orphaned BACKUP_DIR when INSTALL_DIR already exists.
+    case5 = tmp_path / "case5-cleanup-orphan"
+    case5.mkdir()
+    install5 = case5 / "apex-eyes"
+    backup5 = case5 / "apex-eyes.prev.555555"
+    make_runtime_dir(install5, "v2-active", smoke_rc=0)
+    make_runtime_dir(backup5, "v1-orphan", smoke_rc=0)
+    res5 = run_bash(
+        'INSTALL_DIR="$1"; BACKUP_DIR="$2"; cleanup_install_artifacts',
+        str(install5),
+        str(backup5),
+    )
+    assert res5.returncode == 0, res5.stderr
+    assert (install5 / "VERSION").read_text(encoding="utf-8") == "v2-active"
+    assert sorted(p.name for p in case5.iterdir()) == ["apex-eyes"]
+
+    # 6. Swap failure when STAGE_DIR cannot be moved into INSTALL_DIR restores BACKUP_DIR.
+    case6 = tmp_path / "case6-swap-mv-fail"
+    case6.mkdir()
+    install6 = case6 / "apex-eyes"
+    missing_stage6 = case6 / "apex-eyes.stage.missing"
+    make_runtime_dir(install6, "v1-safe", smoke_rc=0)
+    res6 = run_bash('swap_and_verify_install_dir "$1" "$2"', str(missing_stage6), str(install6))
+    assert res6.returncode != 0
+    assert "failed to swap staged runtime" in res6.stderr
+    assert (install6 / "VERSION").read_text(encoding="utf-8") == "v1-safe"
+    assert sorted(p.name for p in case6.iterdir()) == ["apex-eyes"]

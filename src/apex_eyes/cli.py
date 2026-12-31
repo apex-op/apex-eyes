@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import json
 import os
 import pwd
@@ -40,6 +41,7 @@ _GITDIR_FILE_MAX_BYTES = 4_096
 _SYSTEMCTL_NOT_FOUND_RC = 5
 _SYSTEMD_FORBIDDEN_CHARS: frozenset[str] = frozenset({":", "'", '"', "\\", "%"})
 _STATUS_PROPERTIES = "ActiveState,SubState,ActiveEnterTimestamp,RuntimeMaxUSec"
+_DIR_NOFOLLOW_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 ProcRootResolver = Callable[[int], Path]
 
@@ -126,20 +128,58 @@ def _validate_systemd_bind_path(path: Path, label: str) -> None:
         )
 
 
-def _is_real_dir(path: Path) -> bool:
+def _open_child_dir_nofollow(parent_fd: int, name: str, label: str) -> int:
+    """Open a direct child directory of `parent_fd` with `O_NOFOLLOW | O_DIRECTORY`."""
+    if name in {"", ".", ".."} or "/" in name:
+        raise CliError(f"Invalid path component {name!r} in {label}")
     try:
-        st = os.lstat(path)
-    except OSError:
-        return False
-    return stat.S_ISDIR(st.st_mode)
+        return os.open(name, _DIR_NOFOLLOW_FLAGS, dir_fd=parent_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise CliError(f"Refusing symlink component in {label}: {name!r}") from exc
+        if exc.errno == errno.ENOTDIR:
+            # Linux returns ENOTDIR (not ELOOP) when O_DIRECTORY|O_NOFOLLOW hits a symlink.
+            with contextlib.suppress(OSError):
+                if stat.S_ISLNK(os.lstat(name, dir_fd=parent_fd).st_mode):
+                    raise CliError(f"Refusing symlink component in {label}: {name!r}") from exc
+            raise CliError(f"{label} is not a real directory: {name!r}") from exc
+        raise CliError(f"Unable to open {label} ({name!r}): {exc.strerror or exc}") from exc
 
 
-def _is_real_file(path: Path) -> bool:
+def _open_rel_dir_nofollow(root: Path, rel_parts: Sequence[str], label: str) -> int:
+    """Walk `rel_parts` anchored at `root` via `dir_fd` with `O_NOFOLLOW | O_DIRECTORY`."""
+    if not rel_parts:
+        raise CliError(f"{label} must be strictly inside dev root {root}")
     try:
-        st = os.lstat(path)
-    except OSError:
-        return False
-    return stat.S_ISREG(st.st_mode)
+        cur_fd = os.open(root, _DIR_NOFOLLOW_FLAGS)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise CliError(f"Refusing symlink dev root: {root}") from exc
+        if exc.errno == errno.ENOTDIR:
+            with contextlib.suppress(OSError):
+                if stat.S_ISLNK(os.lstat(root).st_mode):
+                    raise CliError(f"Refusing symlink dev root: {root}") from exc
+        raise CliError(f"Unable to open dev root {root}: {exc.strerror or exc}") from exc
+
+    for part in rel_parts:
+        try:
+            next_fd = _open_child_dir_nofollow(cur_fd, part, label)
+        except CliError:
+            os.close(cur_fd)
+            raise
+        os.close(cur_fd)
+        cur_fd = next_fd
+    return cur_fd
+
+
+def _require_regular_file_at(dir_fd: int, name: str, message: str) -> None:
+    """Verify `name` inside `dir_fd` is a real regular file (never a symlink)."""
+    try:
+        st = os.lstat(name, dir_fd=dir_fd)
+    except OSError as exc:
+        raise CliError(message) from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise CliError(message)
 
 
 def _ensure_strictly_within(target: Path, root: Path, label: str) -> None:
@@ -257,39 +297,73 @@ def resolve_host_repo_mount(dev_root: Path, slug: str) -> RepoMountSpec:
             f"Linked gitdir target for {clean_slug!r} does not exist: {raw_target!r}"
         ) from exc
 
-    if not _is_real_dir(resolved_gitdir):
-        raise CliError(f"Resolved gitdir for {clean_slug!r} is not a real directory")
     _ensure_strictly_within(resolved_gitdir, canonical_dev_root, "resolved gitdir")
-    if not _is_real_file(resolved_gitdir / "HEAD"):
-        raise CliError(f"Resolved gitdir for {clean_slug!r} is missing a regular HEAD file")
 
+    wt_name: str | None = None
     if resolved_gitdir.parent.name == "worktrees":
         wt_name = _validate_slug_cli(resolved_gitdir.name)
         common_git_dir = resolved_gitdir.parent.parent
         _ensure_strictly_within(common_git_dir, canonical_dev_root, "common git directory")
-        if not _is_real_dir(common_git_dir) or not _is_real_dir(common_git_dir / "worktrees"):
-            raise CliError(f"Linked worktree parent git dir is invalid for {clean_slug!r}")
-        if not _is_real_dir(common_git_dir / "worktrees" / wt_name):
-            raise CliError(f"Linked worktree entry is not a real directory for {clean_slug!r}")
-        if not _is_real_file(common_git_dir / "HEAD"):
-            raise CliError(
-                f"Linked worktree parent git dir for {clean_slug!r} is missing a regular HEAD file"
-            )
         host_git_dir = common_git_dir
     else:
         host_git_dir = resolved_gitdir
 
     _validate_systemd_bind_path(resolved_gitdir, "resolved gitdir")
     _validate_systemd_bind_path(host_git_dir, "host git directory")
+
+    rel_git_parts = host_git_dir.relative_to(canonical_dev_root).parts
+    host_git_fd = _open_rel_dir_nofollow(
+        canonical_dev_root,
+        rel_git_parts,
+        f"host git directory for {clean_slug!r}",
+    )
     try:
-        host_git_dir_st = os.lstat(host_git_dir)
-    except OSError as exc:
-        raise CliError(
-            f"Unable to inspect host git directory {host_git_dir}: {exc.strerror}"
-        ) from exc
-    if not stat.S_ISDIR(host_git_dir_st.st_mode):
-        raise CliError(f"Host git directory for {clean_slug!r} is not a real directory")
-    host_git_dir_id = (host_git_dir_st.st_dev, host_git_dir_st.st_ino)
+        if wt_name is not None:
+            _require_regular_file_at(
+                host_git_fd,
+                "HEAD",
+                f"Linked worktree parent git dir for {clean_slug!r} is missing a regular HEAD file",
+            )
+            worktrees_fd = _open_child_dir_nofollow(
+                host_git_fd,
+                "worktrees",
+                f"linked worktrees directory for {clean_slug!r}",
+            )
+            try:
+                wt_fd = _open_child_dir_nofollow(
+                    worktrees_fd,
+                    wt_name,
+                    f"linked worktree entry for {clean_slug!r}",
+                )
+                try:
+                    _require_regular_file_at(
+                        wt_fd,
+                        "HEAD",
+                        f"Resolved gitdir for {clean_slug!r} is missing a regular HEAD file",
+                    )
+                finally:
+                    os.close(wt_fd)
+            finally:
+                os.close(worktrees_fd)
+        else:
+            _require_regular_file_at(
+                host_git_fd,
+                "HEAD",
+                f"Resolved gitdir for {clean_slug!r} is missing a regular HEAD file",
+            )
+
+        try:
+            host_git_dir_st = os.fstat(host_git_fd)
+        except OSError as exc:
+            raise CliError(
+                f"Unable to inspect host git directory {host_git_dir}: {exc.strerror or exc}"
+            ) from exc
+        if not stat.S_ISDIR(host_git_dir_st.st_mode):
+            raise CliError(f"Host git directory for {clean_slug!r} is not a real directory")
+        host_git_dir_id = (host_git_dir_st.st_dev, host_git_dir_st.st_ino)
+    finally:
+        os.close(host_git_fd)
+
     return RepoMountSpec(
         slug=clean_slug,
         host_repo=resolved_repo,
@@ -658,18 +732,30 @@ def cmd_off(
     systemctl: SystemctlRunner,
     out: TextIO,
 ) -> int:
-    _run_systemctl_checked(
-        systemctl,
-        ["stop", FUNNEL_UNIT],
-        allowed_rcs=frozenset({0, _SYSTEMCTL_NOT_FOUND_RC}),
-    )
-    _run_systemctl_checked(
-        systemctl,
-        ["stop", SERVICE_UNIT],
-        allowed_rcs=frozenset({0, _SYSTEMCTL_NOT_FOUND_RC}),
-    )
-    remove_dropin(dropin_path)
-    _run_systemctl_checked(systemctl, ["daemon-reload"])
+    errors: list[str] = []
+    for unit in (FUNNEL_UNIT, SERVICE_UNIT):
+        try:
+            _run_systemctl_checked(
+                systemctl,
+                ["stop", unit],
+                allowed_rcs=frozenset({0, _SYSTEMCTL_NOT_FOUND_RC}),
+            )
+        except CliError as exc:
+            errors.append(str(exc))
+
+    try:
+        remove_dropin(dropin_path)
+    except CliError as exc:
+        errors.append(str(exc))
+
+    try:
+        _run_systemctl_checked(systemctl, ["daemon-reload"])
+    except CliError as exc:
+        errors.append(str(exc))
+
+    if errors:
+        raise CliError("; ".join(errors))
+
     out.write("apex-eyes stopped and transient mounts cleared.\n")
     return 0
 
