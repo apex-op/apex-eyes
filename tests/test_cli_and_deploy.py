@@ -9,6 +9,7 @@ import pwd
 import shutil
 import stat
 import subprocess
+import tomllib
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -1656,6 +1657,7 @@ def test_install_sh_stage_source_tree(tmp_path: Path) -> None:
         (root / "pyproject.toml").write_text("[project]\nname = 'apex-eyes'\n", encoding="utf-8")
         (root / "uv.lock").write_text("version = 1\n", encoding="utf-8")
         (root / "README.md").write_text("# apex-eyes\n", encoding="utf-8")
+        (root / "LICENSE").write_text("MIT License\n", encoding="utf-8")
         (root / "deploy" / "apex-eyes.env.example").write_text("A=1\n", encoding="utf-8")
         (root / "deploy" / "systemd" / "apex-eyes.service").write_text(
             "[Service]\n", encoding="utf-8"
@@ -1696,6 +1698,7 @@ def test_install_sh_stage_source_tree(tmp_path: Path) -> None:
     assert (clean_dst / "pyproject.toml").is_file()
     assert (clean_dst / "uv.lock").is_file()
     assert (clean_dst / "README.md").is_file()
+    assert (clean_dst / "LICENSE").is_file()
     assert (clean_dst / "deploy" / "apex-eyes.env.example").is_file()
     assert (clean_dst / "deploy" / "systemd" / "apex-eyes.service").is_file()
     assert (clean_dst / "deploy" / "systemd" / "apex-eyes-funnel.service").is_file()
@@ -1719,6 +1722,7 @@ def test_install_sh_stage_source_tree(tmp_path: Path) -> None:
 
     for name, rel_target, kind in (
         ("top-symlink", "pyproject.toml", "symlink"),
+        ("license-symlink", "LICENSE", "symlink"),
         ("unit-symlink", "deploy/systemd/apex-eyes.service", "symlink"),
         ("src-symlink", "src/apex_eyes/evil.py", "symlink"),
         ("src-fifo", "src/apex_eyes/pipe", "fifo"),
@@ -1737,6 +1741,32 @@ def test_install_sh_stage_source_tree(tmp_path: Path) -> None:
         res = run_stage(bad_src, bad_dst)
         assert res.returncode != 0, f"expected failure for {name}"
         assert res.stderr.strip()
+
+    # 4. Real repo stages cleanly and includes metadata files referenced by pyproject.toml.
+    real_dst = tmp_path / "real-stage"
+    real_dst.mkdir()
+    real_res = run_stage(REPO_ROOT, real_dst)
+    assert real_res.returncode == 0, real_res.stderr
+    for required in ("LICENSE", "README.md", "pyproject.toml", "uv.lock"):
+        staged_path = real_dst / required
+        assert staged_path.is_file() and not staged_path.is_symlink(), required
+
+    pyproject = tomllib.loads((real_dst / "pyproject.toml").read_text(encoding="utf-8"))
+    project = pyproject["project"]
+    assert isinstance(project, dict)
+
+    readme = project["readme"]
+    readme_rel = readme["file"] if isinstance(readme, dict) else readme
+    assert isinstance(readme_rel, str)
+    readme_path = real_dst / readme_rel
+    assert readme_path.is_file() and not readme_path.is_symlink(), readme_rel
+
+    license_files = project["license-files"]
+    assert isinstance(license_files, list) and license_files
+    for entry in license_files:
+        assert isinstance(entry, str)
+        matches = [p for p in real_dst.glob(entry) if p.is_file() and not p.is_symlink()]
+        assert matches, f"staged tree missing regular file for license-files entry {entry!r}"
 
 
 def test_install_sh_validate_public_origin_arg() -> None:

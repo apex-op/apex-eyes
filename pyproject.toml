@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling>=1.25"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
@@ -7,13 +7,43 @@ name = "apex-eyes"
 version = "1.0.0"
 description = "Read-only MCP server with static OAuth 2.1 for scoped repository visibility."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.13"
+keywords = [
+    "mcp",
+    "model-context-protocol",
+    "oauth2",
+    "pkce",
+    "read-only",
+    "security",
+    "systemd",
+    "tailscale",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Environment :: No Input/Output (Daemon)",
+    "Intended Audience :: Developers",
+    "Intended Audience :: System Administrators",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+    "Topic :: Software Development",
+]
 dependencies = [
     "mcp>=2.4,<3",
     "python-multipart>=0.0.9",
     "starlette>=0.27",
     "uvicorn>=0.31.1",
 ]
+
+[project.urls]
+Homepage = "https://github.com/apex-op/apex-eyes"
+Repository = "https://github.com/apex-op/apex-eyes"
+Issues = "https://github.com/apex-op/apex-eyes/issues"
+Changelog = "https://github.com/apex-op/apex-eyes/blob/main/CHANGELOG.md"
 
 [project.scripts]
 apex-eyes = "apex_eyes.cli:main"

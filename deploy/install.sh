@@ -321,7 +321,7 @@ def copy_tree_nofollow(src_fd: int, dst_dir: str, rel_prefix: str) -> None:
 
 
 try:
-    for top_file in ("pyproject.toml", "uv.lock", "README.md"):
+    for top_file in ("pyproject.toml", "uv.lock", "README.md", "LICENSE"):
         copy_reg_file(root_fd, top_file, os.path.join(stage_dir, top_file), top_file)
 
     deploy_fd = open_dir_nofollow(root_fd, "deploy", "deploy")

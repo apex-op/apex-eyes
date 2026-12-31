@@ -31,3 +31,4 @@
 - STATE · 2026-12-31 · Queue UNIT-18 (provider-agnostic project card polish) and Fast Lab (public GitHub readiness audit)
 - UNIT-18 · 2026-12-31 · highlight provider-agnostic MCP server and global kill-switch widget in docs/PROJECT_CARD.md · fast path (docs)
 - STATE · 2026-12-31 · Conclude public GitHub readiness Fast Lab (direct flip + MIT) and queue UNIT-19
+- UNIT-19 · 2026-12-31 · Add MIT LICENSE, PEP 639 pyproject.toml metadata (hatchling>=1.27), employer-ready README.md with portrait Mermaid architecture diagram and 5-tool table, CHANGELOG.md [Unreleased], PROJECT_CARD.md license metadata, spotless AGENTS.md, and deploy/install.sh LICENSE staging with regression tests · review ACCEPT (round 2)

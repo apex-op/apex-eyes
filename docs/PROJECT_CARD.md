@@ -4,6 +4,7 @@
 
 - **Last updated:** 2026-12-31
 - **Status / Version:** Active personal release (v1.0.0)
+- **License:** MIT
 - **Platforms / Runtime:** Headless Linux (Debian 13, Python 3.13+, `systemd`, `ripgrep`, `git`, Tailscale Funnel) + Brave/Chrome (unpacked Manifest V3 toolbar widget)
 
 ---
